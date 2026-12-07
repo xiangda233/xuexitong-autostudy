@@ -7,7 +7,8 @@ const route = source.indexOf('  /* ==================== 路由 =================
 if (route < 0) throw new Error('Userscript route marker missing');
 const instrumented = source.slice(0, route) + `
 window.testApi = { isJobComplete, taskJobScope, scopeJobComplete, platformVideoLimit, chapterHasNoContent, quizNotCreated, workFrameNotCreated,
-  waitIframeLoaded, waitForTaskCompletion, waitChapterReady, processChapterFrame,
+  waitIframeLoaded, waitForTaskCompletion, waitChapterReady, processChapterFrame, pdfTask,
+  scrollDocumentTree, requestDocumentScroll, installDocumentScrollWorker,
   chapterLoop, startWatch,
   setPaused(value) { PAUSED = value; },
   resetWatch() { running = false; lastIframeUrl = ''; nextScanAt = 0; },
@@ -21,7 +22,7 @@ window.testApi = { isJobComplete, taskJobScope, scopeJobComplete, platformVideoL
     imageTask = async () => { calls.push('image'); };
     workTask = async () => { calls.push('work'); };
     initPanel = () => {};
-    return { calls, enableRealVideo() { videoTask = old.videoTask; }, enableRealWork() { workTask = old.workTask; }, restore() { ({ videoTask, audioTask, pdfTask, imageTask, workTask, initPanel } = old); } };
+    return { calls, enableRealVideo() { videoTask = old.videoTask; }, enableRealWork() { workTask = old.workTask; }, enableRealPdf() { pdfTask = old.pdfTask; }, restore() { ({ videoTask, audioTask, pdfTask, imageTask, workTask, initPanel } = old); } };
   }
 };\n})();`;
 
@@ -89,6 +90,111 @@ async function runTests() {
     if (nested) return workPage(doc.querySelector('iframe'), html);
     return doc;
   };
+  const scrollPage = (frame, nested = false) => {
+    const doc = workPage(frame, '<style>html,body{margin:0;height:100%;overflow:hidden}</style><div id="panView" style="height:90px;overflow-y:auto"><div id="pages" style="height:1400px">synthetic document pages</div></div>', nested);
+    return { doc, box: doc.querySelector('#panView'), pages: doc.querySelector('#pages') };
+  };
+  await test('document scrolls an inner panView div progressively and emits scroll events', async (make) => {
+    const root = make(taskHTML('pdf'));
+    const frame = root.querySelector('iframe'), { box } = scrollPage(frame);
+    let events = 0; box.addEventListener('scroll', () => events++);
+    let report = await api.scrollDocumentTree(frame.contentWindow);
+    assert(box.scrollTop > 0 && box.scrollTop < box.scrollHeight - box.clientHeight, 'inner div was not scrolled progressively');
+    for (let i = 0; i < 10; i++) report = await api.scrollDocumentTree(frame.contentWindow);
+    assert(box.scrollTop >= box.scrollHeight - box.clientHeight - 2 && report.targets.every((m) => m.bottom) && events > 1, 'document bottom or scroll events missing');
+  });
+  await test('same-origin nested viewer follows lazy page growth until the new bottom is stable', async (make, calls, stubs) => {
+    const root = make(taskHTML('pdf'));
+    const frame = root.querySelector('iframe'), { box, pages } = scrollPage(frame, true);
+    let grew = false;
+    box.addEventListener('scroll', () => {
+      if (!grew && box.scrollTop >= box.scrollHeight - box.clientHeight - 2) { grew = true; pages.style.height = '2400px'; }
+    });
+    stubs.enableRealPdf();
+    await clock(async (advance) => {
+      const state = track(api.pdfTask(frame)); await advance(20000);
+      assert(grew && state.done && !state.error && box.scrollTop >= box.scrollHeight - box.clientHeight - 2, 'lazy page growth was not followed');
+    });
+  });
+  await test('real PDF processing waits for its platform marker after reaching the bottom', async (make, calls, stubs) => {
+    const root = make(taskHTML('pdf'));
+    const frame = root.querySelector('iframe'), { box } = scrollPage(frame);
+    stubs.enableRealPdf();
+    await clock(async (advance) => {
+      const state = track(api.processChapterFrame(frame, window)); await advance(15000);
+      assert(box.scrollTop > 0 && !state.done && !api.isJobComplete(root.querySelector('.ans-job-icon')), 'scrolling forged task completion');
+      root.querySelector('.ans-job-icon').setAttribute('aria-label', '任务点已完成');
+      await advance(1000); assert(state.done && !state.error, 'platform completion did not release the document task');
+    });
+  });
+  await test('pause stops document scrolling before subsequent steps', async (make, calls, stubs) => {
+    const root = make(taskHTML('pdf'));
+    const frame = root.querySelector('iframe'), { box } = scrollPage(frame);
+    stubs.enableRealPdf();
+    await clock(async (advance) => {
+      const state = track(api.pdfTask(frame)); await advance(250);
+      const top = box.scrollTop; api.setPaused(true); await advance(2000);
+      assert(state.error?.message.includes('已暂停') && box.scrollTop === top, 'paused PDF continued scrolling');
+    });
+  });
+  await test('an empty viewer remains pending and reports a loading timeout', async (make, calls, stubs) => {
+    const root = make(taskHTML('pdf'));
+    const frame = root.querySelector('iframe'); workPage(frame, '');
+    api.setConfig({ taskLoadTimeoutSeconds: 2, taskStableSeconds: 1 }); stubs.enableRealPdf();
+    await clock(async (advance) => {
+      const state = track(api.pdfTask(frame)); await advance(5000);
+      assert(state.done && state.error?.message.includes('仍在加载'), 'blank viewer was treated as bottom');
+    });
+  });
+  await test('cross-origin preview uses a scoped message and validates its response source and origin', async (make) => {
+    const root = make(taskHTML('pdf'));
+    const frame = root.querySelector('iframe'), child = frame.contentWindow;
+    const originalAttr = frame.getAttribute.bind(frame), sent = [];
+    frame.getAttribute = (name) => name === 'src' ? 'https://mooc1.chaoxing.com/mooc-ans/screen/file' : originalAttr(name);
+    const oldPost = child.postMessage;
+    child.postMessage = (message, origin) => { sent.push({ message, origin }); };
+    try {
+      const state = track(api.requestDocumentScroll(frame, window)); await flush();
+      const request = sent[0];
+      assert(request.origin === '*' && request.message.type === 'cx-document-scroll-step' && Object.keys(request.message).length === 2, 'preview handshake exposed data or missed redirect support');
+      const data = { type: 'cx-document-scroll-result', id: request.message.id, report: { targets: [{ top: 100, height: 200, viewport: 100, bottom: true }], pending: 0, inaccessible: 0 } };
+      window.dispatchEvent(new MessageEvent('message', { data, origin: 'https://other.example', source: child }));
+      window.dispatchEvent(new MessageEvent('message', { data, origin: 'https://mooc1.chaoxing.com', source: window }));
+      await flush(); assert(!state.done, 'untrusted response accepted');
+      window.dispatchEvent(new MessageEvent('message', { data, origin: 'https://mooc1.chaoxing.com', source: child }));
+      await flush(); assert(state.done && state.value.targets[0].bottom, 'valid worker response was not accepted');
+    } finally { child.postMessage = oldPost; }
+  });
+  await test('document worker scrolls only for a course ancestor and replies with metrics only', async (make) => {
+    const root = make(taskHTML('pdf'));
+    const frame = root.querySelector('iframe'), { box } = scrollPage(frame), child = frame.contentWindow;
+    const remove = api.installDocumentScrollWorker(child), oldPost = window.postMessage;
+    const replies = []; window.postMessage = (data, origin) => replies.push({ data, origin });
+    const data = { type: 'cx-document-scroll-step', id: 'fixture-request' };
+    try {
+      child.dispatchEvent(new child.MessageEvent('message', { data, origin: 'https://other.example', source: window }));
+      child.dispatchEvent(new child.MessageEvent('message', { data, origin: 'https://mooc1.chaoxing.com', source: child }));
+      await flush(); assert(!box.scrollTop && !replies.length, 'worker accepted unrelated sender');
+      child.dispatchEvent(new child.MessageEvent('message', { data, origin: 'https://mooc1.chaoxing.com', source: window }));
+      await flush(); assert(box.scrollTop > 0 && replies.length === 1 && replies[0].origin === 'https://mooc1.chaoxing.com', 'worker did not scroll or reply');
+      assert(!JSON.stringify(replies).includes('synthetic document pages'), 'worker transmitted document text');
+    } finally { remove(); window.postMessage = oldPost; }
+  });
+  await test('inaccessible preview without a worker stays pending instead of silently completing', async (make, calls, stubs) => {
+    const root = make(taskHTML('pdf'));
+    const frame = root.querySelector('iframe'), doc = workPage(frame, '<iframe id="panView"></iframe>');
+    const pan = doc.querySelector('iframe'), originalAttr = pan.getAttribute.bind(pan), child = pan.contentWindow;
+    pan.getAttribute = (name) => name === 'src' ? 'https://mooc1.chaoxing.com/mooc-ans/screen/file' : originalAttr(name);
+    Object.defineProperty(pan, 'contentDocument', { configurable: true, get() { throw new DOMException('cross-origin', 'SecurityError'); } });
+    const oldPost = child.postMessage; child.postMessage = () => {};
+    api.setConfig({ taskLoadTimeoutSeconds: 3, taskStableSeconds: 1 }); stubs.enableRealPdf();
+    try {
+      await clock(async (advance) => {
+        const state = track(api.pdfTask(frame)); await advance(10000);
+        assert(state.done && state.error?.message.includes('未响应') && !api.isJobComplete(root.querySelector('.ans-job-icon')), 'inaccessible viewer was silently marked read');
+      });
+    } finally { child.postMessage = oldPost; }
+  });
   await test('uncreated quiz status on the chapter page advances without waiting for missing questions', async (make, calls) => {
     const root = make(quizStatus + '<button class="nextChapter">next</button>'); chapter(root);
     let clicks = 0; root.querySelector('button').onclick = () => clicks++;

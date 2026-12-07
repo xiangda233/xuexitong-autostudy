@@ -6,7 +6,7 @@ const { spawnSync } = require('node:child_process');
 const source = fs.readFileSync(path.join(__dirname, '..', '学习通刷课助手.user.js'), 'utf8');
 const route = source.indexOf('  /* ==================== 路由 ==================== */');
 if (route < 0) throw new Error('Cannot locate userscript route');
-const instrumented = source.slice(0, route) + '\nwindow.testApi = { OCS_FONT, decodeFont, fontChecks, applyDecodedText, hasEncryptedText, workTask, extractQuizQuestion, extractWorkQuestion, setQuizAnswer, parseAIAnswer, prepareAIQuestion, channelAI, aiChecks, answerNow, exportDiagnostics, scanQuestionFrames, solveElement, initPanel, showConfigUI, log, setAnswers(fn) { getAnswers = fn; }, setConfig(cfg) { Object.assign(CONFIG, cfg); } };\n})();';
+const instrumented = source.slice(0, route) + '\nwindow.testApi = { OCS_FONT, decodeFont, fontChecks, applyDecodedText, hasEncryptedText, workTask, extractQuizQuestion, extractWorkQuestion, setQuizAnswer, parseAIAnswer, prepareAIQuestion, channelAI, aiChecks, answerNow, exportDiagnostics, snapshotDOMDocument, snapshotDOMTree, scanQuestionFrames, solveElement, initPanel, showConfigUI, log, setAnswers(fn) { getAnswers = fn; }, setConfig(cfg) { Object.assign(CONFIG, cfg); } };\n})();';
 async function runTests() {
   const { applyDecodedText, extractQuizQuestion, extractWorkQuestion, setQuizAnswer } = window.testApi;
   const results = [];
@@ -652,6 +652,42 @@ async function runTests() {
       assert(outcome.cancelled && !el.querySelector('input:checked'), 'cancelled automatic answer was written');
     } finally { el.remove(); }
   });
+  await testAsync('DOM snapshot retains full structure, scrolling geometry, iframe hierarchy and open shadow roots without changing the page', async () => {
+    const root = fixture('<div id="snapshot-reader" style="height:80px;overflow:auto"><p>' + 'synthetic content '.repeat(150) + '</p><div style="height:1000px"></div></div><div id="shadow-host"></div><iframe></iframe>');
+    const reader = root.querySelector('#snapshot-reader'); reader.scrollTop = 75;
+    root.querySelector('#shadow-host').attachShadow({ mode: 'open' }).innerHTML = '<strong id="shadow-element">shadow text</strong>';
+    root.querySelector('iframe').contentDocument.body.innerHTML = '<div id="nested-dom">nested fixture</div>';
+    try {
+      const snapshot = await window.testApi.snapshotDOMTree(window);
+      assert(snapshot.status === 'ok' && snapshot.html.includes('synthetic content '.repeat(150)), 'DOM text or markup was truncated');
+      const html = new DOMParser().parseFromString(snapshot.html, 'text/html');
+      const id = html.querySelector('#snapshot-reader').getAttribute('data-cx-diagnostic-id');
+      const metrics = snapshot.elements.find((node) => node.id === id);
+      assert(metrics.scroll.top === 75 && metrics.scroll.height > metrics.scroll.viewportHeight && metrics.style.overflowY === 'auto', 'scroll geometry missing');
+      assert(snapshot.shadowRoots.some((item) => item.html.includes('shadow-element')) && snapshot.children.some((item) => item.snapshot.html?.includes('nested-dom')), 'shadow root or nested frame missing');
+      assert(reader.scrollTop === 75 && !reader.hasAttribute('data-cx-diagnostic-id'), 'snapshot changed the live page');
+    } finally { root.remove(); }
+  });
+  test('DOM snapshot redacts credentials, form text, URL parameters, inline code and structured attributes', () => {
+    const root = fixture('<input id="snapshot-password" type="password" value="fixture-password"><textarea>private-form-text</textarea><input name="answertype1" value="0"><a href="https://fixture.example/read?token=url-secret#private-fragment">link</a><button onclick="window.secret=\'handler-secret\'">button</button><script>window.secret="script-secret"</script><div id="structured-secret"></div><div id="cxCfgPanel"><input value="panel-secret"></div>');
+    root.querySelector('#structured-secret').setAttribute('data', JSON.stringify({ token: 'structured-token', url: 'https://fixture.example/view?sig=structured-url-secret', name: 'fixture-title' }));
+    try {
+      const snapshot = window.testApi.snapshotDOMDocument(window, ['secret-test-key']).snapshot;
+      const text = JSON.stringify(snapshot);
+      for (const secret of ['fixture-password', 'private-form-text', 'url-secret', 'private-fragment', 'handler-secret', 'script-secret', 'structured-token', 'structured-url-secret', 'panel-secret']) assert(!text.includes(secret), 'DOM exposed ' + secret);
+      assert(snapshot.html.includes('answertype1') && snapshot.html.includes('fixture-title') && snapshot.html.includes('value="0"'), 'useful non-secret attributes were removed');
+    } finally { root.remove(); }
+  });
+  await testAsync('unreadable iframe is explicitly recorded in DOM diagnostics', async () => {
+    const root = fixture('<iframe></iframe>'), frame = root.querySelector('iframe');
+    frame.getAttribute = (name) => name === 'src' ? 'https://unrelated.example/view?token=not-exported' : null;
+    Object.defineProperty(frame, 'contentDocument', { configurable: true, get() { throw new DOMException('cross-origin', 'SecurityError'); } });
+    try {
+      const snapshot = await window.testApi.snapshotDOMTree(window);
+      const child = snapshot.children.find((item) => item.src.includes('unrelated.example'));
+      assert(child?.snapshot.status.includes('inaccessible') && !JSON.stringify(child).includes('not-exported'), 'unreadable frame was omitted or URL token leaked');
+    } finally { root.remove(); }
+  });
   await testAsync('diagnostic export includes answers and state but excludes API key', async () => {
     const plain = fixture('<div class="TiMu"><div class="Zy_TItle font-cxsecret">【单选题】求<img src="https://fixture.example/stem.png">（ ）</div></div>');
     window.testApi.setConfig({ aiEnabled: true, aiKey: 'secret-test-key' });
@@ -661,8 +697,9 @@ async function runTests() {
     URL.revokeObjectURL = () => {};
     HTMLAnchorElement.prototype.click = () => {};
     try {
-      window.testApi.exportDiagnostics();
+      await window.testApi.exportDiagnostics();
       const text = await captured.text(); const data = JSON.parse(text);
+      assert(data.dom?.status === 'ok' && data.dom.html.includes('font-cxsecret') && Array.isArray(data.dom.elements), 'full DOM missing from exported JSON');
       assert(!text.includes('secret-test-key') && data.checks.length >= 2, 'missing checks or exposed key');
       assert(data.taskConfig.taskLoadTimeoutSeconds === 180 && Array.isArray(data.taskLogs)
         && data.frames.every((frame) => Array.isArray(frame.tasks.jobs) && Array.isArray(frame.tasks.videos)), 'missing task timing or playback diagnostics');
@@ -693,10 +730,15 @@ try {
   const diagnosticFixture = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures/image-formula-diagnostic.json'), 'utf8'));
   fs.writeFileSync(html, '<!doctype html><meta charset="utf-8"><body><script>window.fontFixture=' + JSON.stringify(fixtureBase64)
     + ';window.diagnosticFixture=' + JSON.stringify(diagnosticFixture).replace(/</g, '\\u003c') + ';\n'
-    + instrumented.replace(/<\/script/gi, '<\\/script') + '\n(' + runTests.toString() + ')();</script>');
-  const run = spawnSync(browser, ['--headless', '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=15000', '--user-data-dir=' + path.join(temp, 'profile'), '--dump-dom', require('node:url').pathToFileURL(html).href], { encoding: 'utf8', windowsHide: true, timeout: 30000 });
+    + instrumented.replace(/<\/script/gi, '<\\/script') + ('\n(' + runTests.toString() + ')();').replace(/<\/script/gi, '<\\/script') + '</script>');
+  const run = spawnSync(browser, ['--headless', '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=15000', '--user-data-dir=' + path.join(temp, 'profile'), '--dump-dom', require('node:url').pathToFileURL(html).href], { encoding: 'utf8', windowsHide: true, timeout: 30000, maxBuffer: 16 * 1024 * 1024 });
   const match = (run.stdout || '').match(/<pre id="result">([\s\S]*?)<\/pre>/);
-  if (!match) throw new Error('Browser did not return results: ' + (run.error || run.stderr || run.stdout));
+  if (!match) {
+    const failure = path.join(__dirname, '..', '.local', 'choice-regression-failure.html');
+    fs.mkdirSync(path.dirname(failure), { recursive: true });
+    fs.writeFileSync(failure, run.stdout || '');
+    throw new Error('Browser did not return results; saved DOM to ' + failure + ': ' + (run.error || (run.stderr || '').slice(-500)));
+  }
   console.log(match[1]);
   if (match[1].includes('FAIL ')) process.exitCode = 1;
 } finally {

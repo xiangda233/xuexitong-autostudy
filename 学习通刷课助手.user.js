@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         学习通刷课助手
 // @namespace    cx-auto-study
-// @version      1.0.25
+// @version      1.0.28
 // @description  学习通任务点自动完成:视频/音频原速静音连播、自动切章、弹题与章节测验自动答题(字体加密自动解密 + DeepSeek AI 作答)、文档/图片任务处理、拟人化防检测
 // @author       cx-auto-study contributors
 // @license      MIT
@@ -14,6 +14,8 @@
 // @grant        GM_getValue
 // @grant        GM_info
 // @grant        GM_setValue
+// @grant        GM_getTab
+// @grant        GM_saveTab
 // @grant        GM_xmlhttpRequest
 // @connect      127.0.0.1
 // @connect      api.tikuhai.com
@@ -29,7 +31,6 @@
 // @connect      api.openai.com
 // @connect      cdn.jsdelivr.net
 // @connect      *
-// @noframes
 // ==/UserScript==
 //
 // ⚠️ 免责声明
@@ -39,6 +40,12 @@
 
 (function () {
   'use strict';
+
+  // 预览入口可能重定向到其他路径；内嵌页只监听定向滚动请求，不启动任务引擎。
+  if (window.top !== window.self) {
+    installDocumentScrollWorker(window);
+    return;
+  }
 
   /* ==================== 配置 ==================== */
   const DEFAULT_CONFIG = {
@@ -405,7 +412,7 @@
       '#cxCfgPanel button#cfgClose:active{background:linear-gradient(rgba(0,0,0,0.12),rgba(0,0,0,0.12)),linear-gradient(rgba(240,155,196,0.4),rgba(228,145,184,0.32))}';
     document.head.appendChild(style);
     document.body.appendChild(logPanel);
-    log('刷课助手 v' + scriptVersion() + ' / 公共字体误判修复 已加载');
+    log('刷课助手 v' + scriptVersion() + ' / 完整 DOM 诊断导出 已加载');
     document.getElementById('cxCfgBtn').addEventListener('click', showConfigUI);
     document.getElementById('cxRunBtn').addEventListener('click', togglePause);
     document.getElementById('cxAnswerNow').addEventListener('click', answerNow);
@@ -1173,14 +1180,123 @@
           error: media.error?.code || null })),
         audios: Array.from(doc.querySelectorAll('audio')).map((media) => ({ id: media.id,
           emptyAuxiliary: isEmptyAuxiliaryAudio(media), hasSource: !!(media.getAttribute('src') || media.currentSrc || media.querySelector('source[src]')) })),
+        documentScroll: documentScrollChecks.get(doc) || null,
         videoJsAvailable: !!win.videojs
       };
     } catch (_) { return { inaccessible: true }; }
   }
 
-  function exportDiagnostics() {
+  function diagnosticText(value, secrets = []) {
+    let text = String(value ?? '');
+    for (const secret of secrets) if (secret) text = text.split(secret).join('[redacted]');
+    return text.replace(/\b(?:sk-[A-Za-z0-9_-]{12,}|github_pat_[A-Za-z0-9_]+|gh[pousr]_[A-Za-z0-9]{20,})\b/g, '[redacted]');
+  }
+
+  function diagnosticURL(value, base) {
+    try {
+      const url = new URL(value, base);
+      if (!/^https?:$/.test(url.protocol)) return url.protocol + '[omitted]';
+      url.username = ''; url.password = '';
+      for (const key of Array.from(url.searchParams.keys())) url.searchParams.set(key, '[redacted]');
+      if (url.hash) url.hash = '[redacted]';
+      return diagnosticText(url.href);
+    } catch (_) { return '[invalid URL]'; }
+  }
+
+  function diagnosticAttribute(value, base, secrets) {
+    const sanitize = (data, key = '') => {
+      if (/token|secret|password|authorization|cookie|nonce|api.?key|signature|credential|ticket|session|^enc$/i.test(key)) return '[redacted]';
+      if (Array.isArray(data)) return data.map((item) => sanitize(item));
+      if (data && typeof data === 'object') return Object.fromEntries(Object.entries(data).map(([name, item]) => [name, sanitize(item, name)]));
+      if (typeof data === 'string') return diagnosticText(data.replace(/https?:\/\/[^\s"'<>]+/gi, (url) => diagnosticURL(url, base)), secrets);
+      return data;
+    };
+    try { return JSON.stringify(sanitize(JSON.parse(value))); }
+    catch (_) { return sanitize(String(value)); }
+  }
+
+  function snapshotDOMDocument(win, secrets = []) {
+    const doc = win.document;
+    if (!doc.documentElement) return { snapshot: { status: 'loading' }, frames: [] };
+    const snapshot = { status: 'ok', url: diagnosticURL(doc.URL, doc.baseURI), title: diagnosticText(doc.title, secrets),
+      readyState: doc.readyState, capturedAt: new Date().toISOString(), html: '', elements: [], shadowRoots: [], children: [],
+      omitted: ['script bodies', 'inline handler source', 'form text values', 'assistant panels', 'URL query values', 'cookies and storage'],
+      truncated: false };
+    const frames = [];
+    let sequence = 0;
+    const capture = (root, hostId = null) => {
+      const clone = root.nodeType === 9 ? root.documentElement.cloneNode(true) : doc.createElement('div');
+      if (root.nodeType !== 9) for (const node of root.childNodes) clone.append(node.cloneNode(true));
+      const originals = root.nodeType === 9 ? [root.documentElement, ...root.documentElement.querySelectorAll('*')] : Array.from(root.querySelectorAll('*'));
+      const copies = root.nodeType === 9 ? [clone, ...clone.querySelectorAll('*')] : Array.from(clone.querySelectorAll('*'));
+      for (let i = 0; i < originals.length; i++) {
+        const el = originals[i], copy = copies[i];
+        if (el.closest('#cx-panel, #cxCfgPanel, #cxLogs')) { copy.remove(); continue; }
+        const id = 'e' + sequence++;
+        copy.setAttribute('data-cx-diagnostic-id', id);
+        for (const attr of Array.from(copy.attributes)) {
+          const name = attr.name.toLowerCase();
+          if (/^on/.test(name)) copy.setAttribute(attr.name, '[handler omitted]');
+          else if (/token|secret|password|authorization|cookie|nonce|api.?key|signature|credential|ticket|session|^enc$/i.test(name) || name === 'srcdoc') copy.setAttribute(attr.name, '[redacted]');
+          else if (['src', 'href', 'action', 'formaction', 'poster', 'data-src', 'data-original', 'xlink:href'].includes(name)) copy.setAttribute(attr.name, diagnosticURL(attr.value, doc.baseURI));
+          else if (name === 'srcset') copy.setAttribute(attr.name, '[resource list omitted]');
+          else if (name === 'style') copy.setAttribute(attr.name, diagnosticText(attr.value.replace(/url\([^)]*\)/gi, 'url([resource omitted])'), secrets));
+          else if (name !== 'data-cx-diagnostic-id') copy.setAttribute(attr.name, diagnosticAttribute(attr.value, doc.baseURI, secrets));
+        }
+        if (el.tagName === 'SCRIPT') { copy.textContent = '[script body omitted]'; }
+        if (el.tagName === 'STYLE') copy.textContent = diagnosticText(copy.textContent.replace(/url\([^)]*\)/gi, 'url([resource omitted])'), secrets);
+        if (el.tagName === 'INPUT') {
+          const safeValue = /^(?:radio|checkbox)$/.test(el.type) || /^answertype/.test(el.name || '');
+          copy.setAttribute('value', safeValue ? diagnosticText(el.value, secrets) : '[redacted]');
+          if (el.checked) copy.setAttribute('checked', ''); else copy.removeAttribute('checked');
+        }
+        if (el.tagName === 'TEXTAREA') copy.textContent = '[form text omitted]';
+        const rect = el.getBoundingClientRect(), style = win.getComputedStyle(el);
+        snapshot.elements.push({ id, tag: el.tagName.toLowerCase(), shadowHost: hostId,
+          rect: { x: Math.round(rect.x), y: Math.round(rect.y), width: Math.round(rect.width), height: Math.round(rect.height) },
+          scroll: { top: el.scrollTop || 0, left: el.scrollLeft || 0, width: el.scrollWidth || 0, height: el.scrollHeight || 0,
+            viewportWidth: el.clientWidth || 0, viewportHeight: el.clientHeight || 0 },
+          style: { display: style.display, visibility: style.visibility, overflowX: style.overflowX, overflowY: style.overflowY,
+            position: style.position, zIndex: style.zIndex },
+          handlers: ['onclick', 'onscroll', 'onload', 'onwheel'].filter((name) => typeof el[name] === 'function') });
+        if (el.tagName === 'IFRAME') frames.push({ elementId: id, frame: el });
+        if (el.shadowRoot) snapshot.shadowRoots.push({ hostId: id, html: capture(el.shadowRoot, id) });
+      }
+      return diagnosticText(root.nodeType === 9 ? clone.outerHTML : clone.innerHTML, secrets);
+    };
+    snapshot.html = capture(doc);
+    return { snapshot, frames };
+  }
+
+  async function snapshotDOMTree(win, secrets = [], depth = 0, seen = new Set()) {
+    if (seen.has(win)) return { status: 'already captured' };
+    seen.add(win);
+    const { snapshot, frames } = snapshotDOMDocument(win, secrets);
+    for (const { elementId, frame } of frames) {
+      const entry = { elementId, src: diagnosticURL(frame.getAttribute('src') || 'about:blank', win.document.baseURI) };
+      if (depth >= 8) { snapshot.truncated = true; entry.snapshot = { status: 'depth limit', limit: 8 }; }
+      else {
+        try {
+          if (!frame.contentDocument?.documentElement) throw new Error('cross-origin or loading');
+          entry.snapshot = await snapshotDOMTree(frame.contentWindow, secrets, depth + 1, seen);
+        } catch (_) {
+          entry.snapshot = await requestDocumentScroll(frame, win, 'dom') || { status: 'inaccessible or worker unavailable' };
+        }
+      }
+      snapshot.children.push(entry);
+    }
+    return snapshot;
+  }
+
+  let exportingDiagnostics = false;
+  async function exportDiagnostics() {
+    if (exportingDiagnostics) return;
+    exportingDiagnostics = true;
+    const button = document.getElementById('cxDiagnose');
+    if (button) { button.disabled = true; button.textContent = '正在采集网页元素…'; }
+    try {
     const scan = scanQuestionFrames();
-    const data = { time: new Date().toISOString(), version: scriptVersion(), build: 'uncreated-quiz-skip-1',
+    const data = { time: new Date().toISOString(), version: scriptVersion(), build: 'full-dom-diagnostics-1',
       aiConfigured: !!(CONFIG.aiEnabled && CONFIG.aiKey), inaccessibleFrames: scan.inaccessible,
       ai: { model: CONFIG.aiModel, visionModel: CONFIG.aiVisionModel, requests: aiChecks.slice() },
       taskConfig: { autoVideo: CONFIG.autoVideo, autoVideoEnd: CONFIG.autoVideoEnd,
@@ -1189,17 +1305,20 @@
         tasks: frameTaskSnapshot(win),
         font: fontChecks.get(win.document) || null,
         sourceFontBase64: elements.length ? extractFontBase64(win) : null })),
-      checks: answerChecks.slice(), logs: logLines.slice(-60).map((l) => l.line), taskLogs: taskLogLines.slice() };
+      checks: answerChecks.slice(), logs: logLines.slice(-60).map((l) => l.line), taskLogs: taskLogLines.slice(),
+      dom: await snapshotDOMTree(window, [CONFIG.aiKey]) };
     const count = data.frames.reduce((n, f) => n + f.questions.length, 0);
     const failures = answerChecks.filter((c) => !c.ok).length;
     log(`🔎 日志检查:当前 ${count} 题,最近填写失败 ${failures} 次,AI ${data.aiConfigured ? '已配置' : '未启用或缺少 Key'}`,
       failures || !count ? 'warn' : 'ok');
-    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json;charset=utf-8' });
+    const blob = new Blob([diagnosticText(JSON.stringify(data, null, 2), [CONFIG.aiKey])], { type: 'application/json;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a'); a.href = url; a.download = '学习通-诊断日志.json';
     document.body.appendChild(a); a.click(); a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
-    log('诊断日志已导出(不含 API Key)。可将文件用于排查题目填写故障。', 'ok');
+    log('诊断日志和网页 DOM 已导出。含课程内容，分享前请检查；Key、表单文本与 URL 参数值已脱敏。', 'ok');
+    } catch (e) { log('诊断导出失败：' + e.message, 'err'); }
+    finally { exportingDiagnostics = false; if (button) { button.disabled = false; button.textContent = '检查并导出日志'; } }
   }
 
   function matchAnswer(answerArr, options) {
@@ -3037,22 +3156,187 @@ function listFontFaces(doc           = document)                 {
     log('音频播放结束，等待平台确认');
   }
 
+  const documentScrollChecks = new WeakMap();
+
+  function isDocumentPreviewPath(path) {
+    return /^\/(?:mooc-ans\/|mooc2-ans\/)?screen\/file\/?$/.test(path);
+  }
+
+  function courseMessageOrigin(origin) {
+    try { const url = new URL(origin); return /^https?:$/.test(url.protocol) && /(^|\.)chaoxing\.com$/.test(url.hostname); }
+    catch (_) { return false; }
+  }
+
+  function documentNodeVisible(node, win) {
+    if (!node.getClientRects().length) return false;
+    for (let el = node; el; el = el.parentElement) {
+      const style = win.getComputedStyle(el);
+      if (el.hidden || style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') return false;
+    }
+    return !node.closest('#cx-panel, #cxCfgPanel, #cxLogs');
+  }
+
+  function scrollDocumentWindow(win) {
+    const doc = win.document, root = doc.scrollingElement || doc.documentElement;
+    const targets = [], frames = [];
+    if (doc.readyState !== 'complete' || !doc.body?.children.length || !root?.clientHeight) return { ready: false, targets, frames };
+    targets.push(root);
+    for (const el of doc.body.querySelectorAll('*')) {
+      if (el.tagName === 'IFRAME') {
+        if (documentNodeVisible(el, win) && !/^(?:javascript:|about:blank$)/i.test(el.getAttribute('src') || '')) frames.push(el);
+        continue;
+      }
+      if (el === root || !el.clientHeight || el.scrollHeight <= el.clientHeight + 2 || !documentNodeVisible(el, win)) continue;
+      if (/auto|scroll|overlay/.test(win.getComputedStyle(el).overflowY)) targets.push(el);
+    }
+    const metrics = targets.map((el) => {
+      const max = Math.max(0, el.scrollHeight - el.clientHeight);
+      if (el.scrollTop < max - 2) {
+        const next = Math.min(max, el.scrollTop + Math.max(300, Math.floor(el.clientHeight * 0.85)));
+        el.scrollTo({ top: next, left: el.scrollLeft, behavior: 'instant' });
+        el.dispatchEvent(new win.Event('scroll'));
+        if (el === root) win.dispatchEvent(new win.Event('scroll'));
+      }
+      return { top: Math.round(el.scrollTop), height: el.scrollHeight, viewport: el.clientHeight,
+        bottom: el.scrollTop >= Math.max(0, el.scrollHeight - el.clientHeight) - 2 };
+    });
+    return { ready: true, targets: metrics, frames };
+  }
+
+  async function documentExportCapability(create = false) {
+    if (typeof GM_getTab !== 'function' || typeof GM_saveTab !== 'function') return null;
+    const read = () => new Promise((resolve) => GM_getTab((tab) => resolve(tab || {})));
+    try {
+      let tab = await read(), record = tab.cxDOMExport;
+      if (record?.expires > Date.now() && typeof record.token === 'string') return record.token;
+      if (!create) return null;
+      const token = Array.from(crypto.getRandomValues(new Uint32Array(8)), (n) => n.toString(16).padStart(8, '0')).join('');
+      tab.cxDOMExport = { token, expires: Date.now() + 60000 };
+      GM_saveTab(tab);
+      tab = await read();
+      return tab.cxDOMExport?.token === token ? token : null;
+    } catch (_) { return null; }
+  }
+
+  async function requestDocumentScroll(frame, hostWin, mode = 'scroll') {
+    let url;
+    try { url = new URL(frame.getAttribute('src'), hostWin.document.baseURI); } catch (_) { return Promise.resolve(null); }
+    if (!courseMessageOrigin(url.origin) || (mode !== 'dom' && !isDocumentPreviewPath(url.pathname))) return Promise.resolve(null);
+    const capability = mode === 'dom' ? await documentExportCapability(true) : null;
+    if (mode === 'dom' && !capability) return { status: 'userscript tab storage unavailable' };
+    const resultType = mode === 'dom' ? 'cx-document-dom-result' : 'cx-document-scroll-result';
+    return new Promise((resolve) => {
+      const id = 'cx-doc-' + Date.now() + '-' + Math.random().toString(36).slice(2);
+      const source = frame.contentWindow;
+      const channel = new MessageChannel();
+      let timer, settled = false;
+      const finish = (value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer); window.removeEventListener('message', receive);
+        channel.port1.close(); channel.port2.close(); resolve(value);
+      };
+      const accept = (data, transport) => {
+        if (data?.type !== resultType || data.id !== id) return;
+        if (mode === 'dom') {
+          if (data.snapshot?.status !== 'ok' || typeof data.snapshot.html !== 'string' || !Array.isArray(data.snapshot.elements)) return;
+          finish(data.snapshot); return;
+        }
+        const report = data.report;
+        if (!report || !Array.isArray(report.targets) || report.targets.length > 1000 ||
+            !Number.isSafeInteger(report.pending) || report.pending < 0 ||
+            !report.targets.every((m) => Number.isFinite(m.top) && Number.isFinite(m.height) && Number.isFinite(m.viewport) && typeof m.bottom === 'boolean')) return;
+        finish({ ...report, bridges: [{ status: 'connected', transport,
+          origin: courseMessageOrigin(data.workerOrigin) ? data.workerOrigin : url.origin,
+          path: typeof data.workerPath === 'string' ? data.workerPath.split('?')[0].slice(0, 180) : url.pathname }] });
+      };
+      const receive = (event) => {
+        if (event.source !== source || event.origin !== url.origin || event.data?.type !== resultType || event.data.id !== id) return;
+        accept(event.data, 'window');
+      };
+      window.addEventListener('message', receive);
+      channel.port1.onmessage = (event) => accept(event.data, 'port');
+      timer = setTimeout(() => finish(mode === 'dom' ? { status: 'worker timeout', url: diagnosticURL(url.href) } :
+        { targets: [], pending: 1, inaccessible: 1, bridges: [{ status: 'timeout', path: url.pathname, origin: url.origin }] }), mode === 'dom' ? 5000 : 1500);
+      // 仅发送随机请求 ID 和滚动指令，不携带课程或身份数据；端口随指定 iframe 传递，兼容入口重定向。
+      try { source.postMessage({ type: mode === 'dom' ? 'cx-document-dom-snapshot' : 'cx-document-scroll-step', id,
+        ...(mode === 'dom' ? { capability } : {}) }, '*', [channel.port2]); }
+      catch (_) { finish(null); }
+    });
+  }
+
+  async function scrollDocumentTree(win, depth = 0) {
+    const own = scrollDocumentWindow(win);
+    const report = { targets: own.targets, pending: own.ready ? 0 : 1, inaccessible: 0, bridges: [] };
+    for (const frame of own.frames) {
+      if (depth >= 4) { report.pending++; continue; }
+      let child;
+      try {
+        if (!frame.contentDocument?.body) throw new Error('preview not accessible');
+        if (frame.getAttribute('src') && frame.contentDocument.URL === 'about:blank' && !frame.contentDocument.body.children.length) {
+          report.pending++; continue;
+        }
+        child = await scrollDocumentTree(frame.contentWindow, depth + 1);
+      } catch (_) {
+        child = await requestDocumentScroll(frame, win);
+        if (!child) { report.pending++; report.inaccessible++; continue; }
+      }
+      report.targets.push(...child.targets);
+      report.pending += child.pending;
+      report.inaccessible += child.inaccessible || 0;
+      report.bridges.push(...(child.bridges || []));
+    }
+    return report;
+  }
+
+  function installDocumentScrollWorker(win) {
+    const receive = async (event) => {
+      const ancestors = Array.from(win.location.ancestorOrigins || []);
+      let referrerOrigin = '';
+      try { referrerOrigin = new URL(win.document.referrer).origin; } catch (_) { /* 无 referrer */ }
+      const knownAncestor = event.source === win.parent || event.source === win.top;
+      const portAncestor = !event.source && !!event.ports?.[0] && (ancestors.includes(event.origin) || event.origin === referrerOrigin);
+      if (!courseMessageOrigin(event.origin) || (!knownAncestor && !portAncestor) ||
+          !['cx-document-scroll-step', 'cx-document-dom-snapshot'].includes(event.data?.type) || typeof event.data.id !== 'string' || event.data.id.length > 100) return;
+      try {
+        if (event.data.type === 'cx-document-dom-snapshot') {
+          const capability = await documentExportCapability();
+          if (!capability || event.data.capability !== capability) return;
+        }
+        const result = event.data.type === 'cx-document-dom-snapshot'
+          ? { type: 'cx-document-dom-result', id: event.data.id, snapshot: await snapshotDOMTree(win) }
+          : { type: 'cx-document-scroll-result', id: event.data.id, report: await scrollDocumentTree(win) };
+        result.workerOrigin = win.location.origin; result.workerPath = win.location.pathname;
+        if (event.ports?.[0]) { event.ports[0].postMessage(result); event.ports[0].close(); }
+        else if (event.source) event.source.postMessage(result, event.origin);
+      } catch (_) { /* 加载中等待下一次请求，不上报完成 */ }
+    };
+    win.addEventListener('message', receive);
+    return () => win.removeEventListener('message', receive);
+  }
+
   async function pdfTask(iframe) {
     await waitIframeLoaded(iframe);
-    const win = iframe.contentWindow;
-    try {
-      const pan = win.document.querySelector('#panView');
-      if (pan && pan.contentWindow) {
-        const pw = pan.contentWindow;
-        pw.scrollTo(0, pw.document.body.scrollHeight);
-        await sleep(1);
-        pw.scrollTo(0, pw.document.body.scrollHeight);
-      } else {
-        win.scrollTo(0, win.document.body.scrollHeight);
+    const win = iframe.contentWindow, doc = win.document, started = Date.now();
+    let signature = '', stableAt = Date.now(), lastReport = null;
+    log('文档预览：逐屏滚动并等待页面加载');
+    while (true) {
+      if (PAUSED) throw new Error('已暂停，保留当前文档任务');
+      if (!iframe.isConnected || iframe.contentDocument !== doc) throw new Error('文档任务页面已切换');
+      if (scopeJobComplete(taskJobScope(iframe))) return;
+      const report = await scrollDocumentTree(win);
+      lastReport = report;
+      documentScrollChecks.set(doc, report);
+      const next = JSON.stringify(report);
+      if (signature !== next) { signature = next; stableAt = Date.now(); }
+      if (report.targets.length && !report.pending && report.targets.every((m) => m.bottom) &&
+          Date.now() - stableAt >= timingMs('taskStableSeconds')) break;
+      if (Date.now() - started >= Math.max(timingMs('taskLoadTimeoutSeconds'), timingMs('taskStableSeconds') + 1000)) {
+        throw new Error(lastReport?.inaccessible ? '文档预览页未响应，请更新脚本并刷新整页后重试' : '文档仍在加载或尚未滚动到底部');
       }
-    } catch (e) { /* ignore */ }
-    await sleep(1);
-    log('文档已打开，等待平台确认');
+      await sleep(0.5);
+    }
+    log('文档已滚动到底部，等待平台确认');
   }
 
   // 图片任务点:没有视频,打开后"看完"图片即完成(停留 + 轻微滚动模拟查看)
