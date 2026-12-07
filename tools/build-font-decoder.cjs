@@ -7,8 +7,7 @@ const modules = ['ref-table.ts', 'worker.ts', 'bitmap.ts'].map(name => {
   const input = fs.readFileSync(path.join(vendor, name), 'utf8');
   return stripTypeScriptTypes(input, { mode: 'strip' })
     .replace(/^import .* from .*;\r?\n/gm, '')
-    .replace(/^export /gm, '')
-    .split(/\r?\n/).map(line => line.trimEnd()).join('\n');
+    .replace(/^export /gm, '');
 }).join('\n');
 const decoder = fs.readFileSync(path.join(root, 'src/font-decoder.js'), 'utf8')
   .replace('/* OCS_LICENSE */', () => '/*\n' + fs.readFileSync(path.join(vendor, 'LICENSE'), 'utf8') + '\n*/')
@@ -19,5 +18,5 @@ const input = fs.readFileSync(script, 'utf8');
 const start = input.indexOf('  /* ==================== 字体加密解密');
 const end = input.indexOf('  /* ==================== 视频弹题处理', start);
 if (start < 0 || end < 0) throw new Error('Font decoder markers missing');
-fs.writeFileSync(script, (input.slice(0, start) + decoder.trimEnd() + '\n\n' + input.slice(end)).trimEnd() + '\n');
+fs.writeFileSync(script, input.slice(0, start) + decoder + '\n' + input.slice(end));
 console.log('Bundled OCS bitmap decoder and offline reference table');

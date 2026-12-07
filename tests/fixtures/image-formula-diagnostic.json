@@ -1,0 +1,344 @@
+{
+  "source": "Fully synthetic public-font regression fixture; no course data or real image URLs",
+  "fontContext": {
+    "embeddedSource": false,
+    "families": [
+      "din",
+      "marking",
+      "cxchinesequote1",
+      "cxchinesequote"
+    ]
+  },
+  "questions": [
+    {
+      "type": "0",
+      "question": "<span>【单选题】</span>求<img src=\"https://fixture.example/formula/stem-1.png\">( )",
+      "encrypted": true,
+      "fontDefinitionFound": false,
+      "fontContext": {
+        "embeddedSource": false,
+        "families": [
+          "din",
+          "marking",
+          "cxchinesequote1",
+          "cxchinesequote"
+        ]
+      },
+      "markedTextSamples": [
+        {
+          "text": "【单选题】",
+          "parentClass": "newZy_TItle",
+          "fontFamily": "CXChineseQuote, Arial, sans-serif"
+        },
+        {
+          "text": "求",
+          "parentClass": "clearfix font-cxsecret fontLabel",
+          "fontFamily": "CXChineseQuote, Arial, sans-serif"
+        }
+      ],
+      "nativeChoiceInputs": 0,
+      "options": [
+        {
+          "index": 0,
+          "inputType": null,
+          "disabled": false,
+          "checked": false,
+          "text": "1",
+          "rowClass": "font-cxsecret before-after",
+          "hasClickHandler": true
+        },
+        {
+          "index": 1,
+          "inputType": null,
+          "disabled": false,
+          "checked": false,
+          "text": "2",
+          "rowClass": "font-cxsecret before-after",
+          "hasClickHandler": true
+        },
+        {
+          "index": 2,
+          "inputType": null,
+          "disabled": false,
+          "checked": false,
+          "text": "<img src=\"https://fixture.example/formula/option-c-1.png\">",
+          "rowClass": "font-cxsecret before-after",
+          "hasClickHandler": true
+        },
+        {
+          "index": 3,
+          "inputType": null,
+          "disabled": false,
+          "checked": false,
+          "text": "<img src=\"https://fixture.example/formula/option-d-1.png\">",
+          "rowClass": "font-cxsecret before-after",
+          "hasClickHandler": true
+        }
+      ]
+    },
+    {
+      "type": "0",
+      "question": "<span>【单选题】</span>求<img src=\"https://fixture.example/formula/stem-2.png\">( )",
+      "encrypted": true,
+      "fontDefinitionFound": false,
+      "fontContext": {
+        "embeddedSource": false,
+        "families": [
+          "din",
+          "marking",
+          "cxchinesequote1",
+          "cxchinesequote"
+        ]
+      },
+      "markedTextSamples": [
+        {
+          "text": "【单选题】",
+          "parentClass": "newZy_TItle",
+          "fontFamily": "CXChineseQuote, Arial, sans-serif"
+        },
+        {
+          "text": "求",
+          "parentClass": "clearfix font-cxsecret fontLabel",
+          "fontFamily": "CXChineseQuote, Arial, sans-serif"
+        }
+      ],
+      "nativeChoiceInputs": 0,
+      "options": [
+        {
+          "index": 0,
+          "inputType": null,
+          "disabled": false,
+          "checked": false,
+          "text": "1",
+          "rowClass": "font-cxsecret before-after",
+          "hasClickHandler": true
+        },
+        {
+          "index": 1,
+          "inputType": null,
+          "disabled": false,
+          "checked": false,
+          "text": "2",
+          "rowClass": "font-cxsecret before-after",
+          "hasClickHandler": true
+        },
+        {
+          "index": 2,
+          "inputType": null,
+          "disabled": false,
+          "checked": false,
+          "text": "<img src=\"https://fixture.example/formula/option-c-2.png\">",
+          "rowClass": "font-cxsecret before-after",
+          "hasClickHandler": true
+        },
+        {
+          "index": 3,
+          "inputType": null,
+          "disabled": false,
+          "checked": false,
+          "text": "<img src=\"https://fixture.example/formula/option-d-2.png\">",
+          "rowClass": "font-cxsecret before-after",
+          "hasClickHandler": true
+        }
+      ]
+    },
+    {
+      "type": "0",
+      "question": "<span>【单选题】</span>求<img src=\"https://fixture.example/formula/stem-3.png\">( )",
+      "encrypted": true,
+      "fontDefinitionFound": false,
+      "fontContext": {
+        "embeddedSource": false,
+        "families": [
+          "din",
+          "marking",
+          "cxchinesequote1",
+          "cxchinesequote"
+        ]
+      },
+      "markedTextSamples": [
+        {
+          "text": "【单选题】",
+          "parentClass": "newZy_TItle",
+          "fontFamily": "CXChineseQuote, Arial, sans-serif"
+        },
+        {
+          "text": "求",
+          "parentClass": "clearfix font-cxsecret fontLabel",
+          "fontFamily": "CXChineseQuote, Arial, sans-serif"
+        }
+      ],
+      "nativeChoiceInputs": 0,
+      "options": [
+        {
+          "index": 0,
+          "inputType": null,
+          "disabled": false,
+          "checked": false,
+          "text": "1",
+          "rowClass": "font-cxsecret before-after",
+          "hasClickHandler": true
+        },
+        {
+          "index": 1,
+          "inputType": null,
+          "disabled": false,
+          "checked": false,
+          "text": "2",
+          "rowClass": "font-cxsecret before-after",
+          "hasClickHandler": true
+        },
+        {
+          "index": 2,
+          "inputType": null,
+          "disabled": false,
+          "checked": false,
+          "text": "<img src=\"https://fixture.example/formula/option-c-3.png\">",
+          "rowClass": "font-cxsecret before-after",
+          "hasClickHandler": true
+        },
+        {
+          "index": 3,
+          "inputType": null,
+          "disabled": false,
+          "checked": false,
+          "text": "<img src=\"https://fixture.example/formula/option-d-3.png\">",
+          "rowClass": "font-cxsecret before-after",
+          "hasClickHandler": true
+        }
+      ]
+    },
+    {
+      "type": "0",
+      "question": "<span>【单选题】</span>求<img src=\"https://fixture.example/formula/stem-4.png\">( )",
+      "encrypted": true,
+      "fontDefinitionFound": false,
+      "fontContext": {
+        "embeddedSource": false,
+        "families": [
+          "din",
+          "marking",
+          "cxchinesequote1",
+          "cxchinesequote"
+        ]
+      },
+      "markedTextSamples": [
+        {
+          "text": "【单选题】",
+          "parentClass": "newZy_TItle",
+          "fontFamily": "CXChineseQuote, Arial, sans-serif"
+        },
+        {
+          "text": "求",
+          "parentClass": "clearfix font-cxsecret fontLabel",
+          "fontFamily": "CXChineseQuote, Arial, sans-serif"
+        }
+      ],
+      "nativeChoiceInputs": 0,
+      "options": [
+        {
+          "index": 0,
+          "inputType": null,
+          "disabled": false,
+          "checked": false,
+          "text": "1",
+          "rowClass": "font-cxsecret before-after",
+          "hasClickHandler": true
+        },
+        {
+          "index": 1,
+          "inputType": null,
+          "disabled": false,
+          "checked": false,
+          "text": "2",
+          "rowClass": "font-cxsecret before-after",
+          "hasClickHandler": true
+        },
+        {
+          "index": 2,
+          "inputType": null,
+          "disabled": false,
+          "checked": false,
+          "text": "<img src=\"https://fixture.example/formula/option-c-4.png\">",
+          "rowClass": "font-cxsecret before-after",
+          "hasClickHandler": true
+        },
+        {
+          "index": 3,
+          "inputType": null,
+          "disabled": false,
+          "checked": false,
+          "text": "<img src=\"https://fixture.example/formula/option-d-4.png\">",
+          "rowClass": "font-cxsecret before-after",
+          "hasClickHandler": true
+        }
+      ]
+    },
+    {
+      "type": "0",
+      "question": "<span>【单选题】</span>求<img src=\"https://fixture.example/formula/stem-5.png\">( )",
+      "encrypted": true,
+      "fontDefinitionFound": false,
+      "fontContext": {
+        "embeddedSource": false,
+        "families": [
+          "din",
+          "marking",
+          "cxchinesequote1",
+          "cxchinesequote"
+        ]
+      },
+      "markedTextSamples": [
+        {
+          "text": "【单选题】",
+          "parentClass": "newZy_TItle",
+          "fontFamily": "CXChineseQuote, Arial, sans-serif"
+        },
+        {
+          "text": "求",
+          "parentClass": "clearfix font-cxsecret fontLabel",
+          "fontFamily": "CXChineseQuote, Arial, sans-serif"
+        }
+      ],
+      "nativeChoiceInputs": 0,
+      "options": [
+        {
+          "index": 0,
+          "inputType": null,
+          "disabled": false,
+          "checked": false,
+          "text": "1",
+          "rowClass": "font-cxsecret before-after",
+          "hasClickHandler": true
+        },
+        {
+          "index": 1,
+          "inputType": null,
+          "disabled": false,
+          "checked": false,
+          "text": "2",
+          "rowClass": "font-cxsecret before-after",
+          "hasClickHandler": true
+        },
+        {
+          "index": 2,
+          "inputType": null,
+          "disabled": false,
+          "checked": false,
+          "text": "<img src=\"https://fixture.example/formula/option-c-5.png\">",
+          "rowClass": "font-cxsecret before-after",
+          "hasClickHandler": true
+        },
+        {
+          "index": 3,
+          "inputType": null,
+          "disabled": false,
+          "checked": false,
+          "text": "<img src=\"https://fixture.example/formula/option-d-5.png\">",
+          "rowClass": "font-cxsecret before-after",
+          "hasClickHandler": true
+        }
+      ]
+    }
+  ]
+}

@@ -41,6 +41,34 @@
     return nodes;
   }
 
+  // 图片属性不是字体密文;ASCII 选项标签、数字及空白也无需汉字映射。
+  function needsFontDecoding(text) {
+    return /[^\x00-\x7f\s\u200b-\u200f\u2060\ufeff]/u.test(text || '');
+  }
+
+  function fontFamilyList(value) {
+    return String(value || '').split(',').map((family) => family.replace(/["']/g, '').trim().toLowerCase()).filter(Boolean);
+  }
+
+  // 这些是平台公共界面字体,不是题目置换字体。
+  function isPlatformUiFont(family) {
+    return /^(?:din|marking|cxchinesequote\d*)$/.test(family);
+  }
+
+  function fontContext(win) {
+    return {
+      embeddedSource: !!extractFontBase64(win),
+      families: [...new Set(Array.from(win.document.fonts || [], (face) =>
+        face.family.replace(/["']/g, '').trim().toLowerCase()))]
+    };
+  }
+
+  function markedFontTextNodes(el) {
+    if (!el.closest('.font-cxsecret') && !el.querySelector('.font-cxsecret')) return [];
+    return readableTextNodes(el).filter((node) =>
+      needsFontDecoding(node.nodeValue) && !!node.parentElement.closest('.font-cxsecret'));
+  }
+
   async function decodeFont(win) {
     const doc = win.document;
     if (fontJobs.has(doc)) return fontJobs.get(doc);
@@ -50,14 +78,17 @@
   }
 
   async function decodeFontDocument(win) {
-    const doc = win.document, roots = encryptedRoots(doc);
+    const doc = win.document, allRoots = encryptedRoots(doc);
+    if (!allRoots.length) return true;
+    const roots = allRoots.filter(hasEncryptedText);
+    const diagnostic = { method: 'ocs-bitmap-frb2', build: 'ocs-fontfix-5',
+      sourceCommit: '06c2af62d2708f5042b913caf4a3cabb251e66a9',
+      roots: allRoots.length, skippedRoots: allRoots.length - roots.length, decodedRoots: 0, totalCharacters: 0,
+      mappedCharacters: 0, changedCharacters: 0, missingCharacters: [], lowConfidence: [], details: [],
+      fontContext: fontContext(win) };
+    fontChecks.set(doc, diagnostic);
     if (!roots.length) return true;
     const b64 = extractFontBase64(win);
-    const diagnostic = { method: 'ocs-bitmap-frb2', build: 'ocs-fontfix-2',
-      sourceCommit: '06c2af62d2708f5042b913caf4a3cabb251e66a9',
-      roots: roots.length, decodedRoots: 0, totalCharacters: 0,
-      mappedCharacters: 0, changedCharacters: 0, missingCharacters: [], lowConfidence: [], details: [] };
-    fontChecks.set(doc, diagnostic);
     if (!b64) {
       diagnostic.error = '未找到加密字体定义';
       log('🔐 未找到加密字体定义,保留原字体并跳过加密题目', 'warn'); return false;
@@ -102,7 +133,7 @@
         applyDecodedText([root, ...root.querySelectorAll('.font-cxsecret')], resolved);
         diagnostic.decodedRoots++;
       }
-      const complete = !doc.querySelector('.font-cxsecret');
+      const complete = !hasEncryptedText(doc.documentElement);
       log(`🔓 OCS 解密:${diagnostic.changedCharacters} 个字符已还原,${diagnostic.decodedRoots}/${roots.length} 个区域完成`, complete ? 'ok' : 'warn');
       if (diagnostic.lowConfidence.length) log(`OCS 提示:${diagnostic.lowConfidence.length} 个字符识别置信度较低,请人工核对`, 'warn');
       if (!complete) log('未完整匹配的区域保留原字体;对应题目不会发送给 AI。请导出诊断日志。', 'warn');
@@ -114,7 +145,25 @@
   }
 
   function hasEncryptedText(el) {
-    return !!el.closest('.font-cxsecret') || !!el.querySelector('.font-cxsecret');
+    const nodes = markedFontTextNodes(el);
+    if (!nodes.length) return false;
+    const win = el.ownerDocument.defaultView, context = fontContext(win);
+    // 平台也给正常中文加这个类;没有字体定义时,类名本身不代表密文。
+    // FontFaceSet 包含外部样式表及脚本注册的字体,不依赖 CSSOM 跨域读取。
+    if (context.embeddedSource || context.families.some((family) => /cxsecret/i.test(family))) return true;
+    // 公共字体出现在 computedStyle 的回退链里,不说明该字符被加密。
+    // 未知族名须由加密标记区域额外引入;整页继承的排版字体不算证据。
+    return nodes.some((node) => {
+      const used = fontFamilyList(win.getComputedStyle(node.parentElement).fontFamily);
+      for (let marker = node.parentElement.closest('.font-cxsecret'); marker;
+        marker = marker.parentElement?.closest('.font-cxsecret')) {
+        const local = fontFamilyList(win.getComputedStyle(marker).fontFamily);
+        const inherited = marker.parentElement ? fontFamilyList(win.getComputedStyle(marker.parentElement).fontFamily) : [];
+        if (local.some((family) => !isPlatformUiFont(family) && context.families.includes(family)
+          && used.includes(family) && !inherited.includes(family))) return true;
+      }
+      return false;
+    });
   }
 
   // OCS 的逐字符映射只应用于文本节点;嵌套区域去重,避免重复解码。
@@ -129,3 +178,4 @@
       el.style.setProperty('font-family', '"Microsoft YaHei", sans-serif', 'important');
     }
   }
+
