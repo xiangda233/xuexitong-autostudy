@@ -16,13 +16,15 @@ window.testApi = { isJobComplete, taskJobScope, scopeJobComplete, platformVideoL
   stubTasks() {
     const old = { videoTask, audioTask, pdfTask, imageTask, workTask, initPanel };
     const calls = [];
-    videoTask = async () => { calls.push('video'); };
-    audioTask = async () => { calls.push('audio'); };
-    pdfTask = async () => { calls.push('pdf'); };
-    imageTask = async () => { calls.push('image'); };
-    workTask = async () => { calls.push('work'); };
+    const failures = new Map();
+    const record = (type) => async (frame) => { calls.push(type); if (failures.has(frame)) throw new Error(failures.get(frame)); };
+    videoTask = record('video');
+    audioTask = record('audio');
+    pdfTask = record('pdf');
+    imageTask = record('image');
+    workTask = record('work');
     initPanel = () => {};
-    return { calls, enableRealVideo() { videoTask = old.videoTask; }, enableRealWork() { workTask = old.workTask; }, enableRealPdf() { pdfTask = old.pdfTask; }, restore() { ({ videoTask, audioTask, pdfTask, imageTask, workTask, initPanel } = old); } };
+    return { calls, fail(frame, message) { if (message) failures.set(frame, message); else failures.delete(frame); }, enableRealVideo() { videoTask = old.videoTask; }, enableRealWork() { workTask = old.workTask; }, enableRealPdf() { pdfTask = old.pdfTask; }, restore() { ({ videoTask, audioTask, pdfTask, imageTask, workTask, initPanel } = old); } };
   }
 };\n})();`;
 
@@ -94,6 +96,120 @@ async function runTests() {
     const doc = workPage(frame, '<style>html,body{margin:0;height:100%;overflow:hidden}</style><div id="panView" style="height:90px;overflow-y:auto"><div id="pages" style="height:1400px">synthetic document pages</div></div>', nested);
     return { doc, box: doc.querySelector('#panView'), pages: doc.querySelector('#pages') };
   };
+  const reviewedWork = (frame, finished = true) => {
+    const doc = workPage(frame, '<div class="TiMu">Synthetic reviewed question</div>', true);
+    Object.defineProperty(doc, 'URL', { configurable: true, value: 'https://fixture.example/mooc-ans/work/selectWorkQuestionYiPiYue' });
+    if (finished) frame.parentElement.classList.add('ans-job-finished');
+    return doc;
+  };
+  const callbackVideo = (frame, complete = false, duration = 120) => {
+    const doc = workPage(frame, '<video></video>');
+    const state = { complete, duration, playCalls: 0 };
+    frame.contentWindow.isUnFinishJob = () => !state.complete;
+    doc.querySelector('video').player = { duration: () => state.duration, play() { state.playCalls++; }, paused: () => false,
+      muted() {}, playbackRate() {}, on() {}, off() {} };
+    return state;
+  };
+  await test('loaded video accepts its own platform completion callback despite stale DOM labels', (make) => {
+    const root = make(taskHTML('video')); callbackVideo(root.querySelector('iframe'), true);
+    assert(api.isJobComplete(root.querySelector('.ans-job-icon')), 'platform callback completion was ignored');
+    assert(root.querySelector('.ans-job-icon').getAttribute('aria-label') === '任务点未完成', 'callback altered the platform marker');
+  });
+  await test('an early false callback before media metadata never skips the video', (make) => {
+    const root = make(taskHTML('video')); callbackVideo(root.querySelector('iframe'), true, NaN);
+    assert(!api.isJobComplete(root.querySelector('.ans-job-icon')), 'unready callback skipped playback');
+  });
+  await test('a sibling video callback never completes the current video', (make) => {
+    const root = make(taskHTML('video') + taskHTML('video'));
+    const frames = root.querySelectorAll('iframe'); callbackVideo(frames[0], true); callbackVideo(frames[1], false);
+    const icons = root.querySelectorAll('.ans-job-icon');
+    assert(api.isJobComplete(icons[0]) && !api.isJobComplete(icons[1]), 'video callback escaped its own module');
+  });
+  await test('three videos and three works advance using per-video callbacks and per-work markers', async (make, calls) => {
+    const root = make(Array.from({ length: 3 }, () => taskHTML('video') + taskHTML('work')).join('') + '<button class="nextChapter">next</button>'); chapter(root);
+    const frames = root.querySelectorAll('iframe'), icons = root.querySelectorAll('.ans-job-icon');
+    const videoStates = [0, 2, 4].map((i) => callbackVideo(frames[i]));
+    for (const i of [1, 3, 5]) workPage(frames[i], '<div class="questionLi">Synthetic pending work</div>', true);
+    let clicks = 0; root.querySelector('button').onclick = () => clicks++;
+    await clock(async (advance) => {
+      const state = track(api.chapterLoop()); await advance(5000);
+      for (let i = 0; i < 3; i++) {
+        assert(calls.join() === Array.from({ length: i }, () => 'video,work').concat('video').join(',') && !clicks, 'video order or premature chapter jump');
+        videoStates[i].complete = true; await advance(2000);
+        assert(calls.at(-1) === 'work' && !clicks, 'callback did not release the next work');
+        icons[i * 2 + 1].setAttribute('aria-label', '任务点已完成'); await advance(2000);
+      }
+      await advance(5000);
+      assert(state.done && state.value === true && clicks === 1 && calls.join() === 'video,work,video,work,video,work', 'six task page did not finish');
+    });
+  });
+  await test('one failed task does not prevent later same-page tasks and pending task is retried', async (make, calls, stubs) => {
+    const root = make(taskHTML('video') + taskHTML('work') + taskHTML('pdf') + '<button class="nextChapter">next</button>'); chapter(root);
+    const frames = root.querySelectorAll('iframe'), icons = root.querySelectorAll('.ans-job-icon');
+    workPage(frames[1], '<div class="questionLi">Synthetic pending work</div>', true);
+    stubs.fail(frames[0], 'Synthetic player load timeout');
+    let clicks = 0; root.querySelector('button').onclick = () => clicks++;
+    await clock(async (advance) => {
+      const first = track(api.chapterLoop()); await advance(5000);
+      assert(calls.join() === 'video,work' && !clicks, 'first failure blocked later work');
+      icons[1].setAttribute('aria-label', '任务点已完成'); await advance(2000);
+      assert(calls.join() === 'video,work,pdf' && !clicks, 'later document was blocked');
+      icons[2].setAttribute('aria-label', '任务点已完成'); await advance(2000);
+      assert(first.done && first.value === false && !clicks, 'failed video was lost or chapter advanced');
+      stubs.fail(frames[0], null); const second = track(api.chapterLoop()); await advance(5000);
+      assert(calls.join() === 'video,work,pdf,video', 'retry repeated completed siblings');
+      icons[0].setAttribute('aria-label', '任务点已完成'); await advance(6000);
+      assert(second.done && second.value === true && clicks === 1, 'pending task did not finish after retry');
+    });
+  });
+  await test('a reviewed work page and its own finished parent override a stale unfinished label', (make) => {
+    const root = make(taskHTML('work'));
+    reviewedWork(root.querySelector('iframe'));
+    const icon = root.querySelector('.ans-job-icon');
+    assert(api.isJobComplete(icon) && api.scopeJobComplete(icon.parentElement), 'reviewed work remains pending');
+    assert(icon.getAttribute('aria-label') === '任务点未完成', 'completion check changed the platform label');
+  });
+  await test('a finished work parent alone never overrides an unfinished editable work', (make) => {
+    const root = make(taskHTML('work'));
+    const frame = root.querySelector('iframe'); workPage(frame, '<div class="questionLi">Editable fixture</div>', true);
+    frame.parentElement.classList.add('ans-job-finished');
+    assert(!api.isJobComplete(root.querySelector('.ans-job-icon')), 'finished CSS skipped an editable work');
+  });
+  await test('a reviewed page without its own finished marker stays pending', (make) => {
+    const root = make(taskHTML('work'));
+    reviewedWork(root.querySelector('iframe'), false);
+    assert(!api.isJobComplete(root.querySelector('.ans-job-icon')), 'review route alone completed the task');
+  });
+  await test('reviewed sibling work never completes a different pending work', (make) => {
+    const root = make(taskHTML('work') + taskHTML('work'));
+    const frames = root.querySelectorAll('iframe'); reviewedWork(frames[0]); workPage(frames[1], '<div class="questionLi">Pending sibling</div>', true);
+    const icons = root.querySelectorAll('.ans-job-icon');
+    assert(api.isJobComplete(icons[0]) && !api.isJobComplete(icons[1]), 'review completion leaked to another work');
+  });
+  await test('three videos and three works process pending modules in order and skip only the reviewed work', async (make, calls) => {
+    const root = make(taskHTML('video', true) + taskHTML('work') + taskHTML('video') + taskHTML('work') + taskHTML('video', true) + taskHTML('work') + '<button class="nextChapter">next</button>'); chapter(root);
+    const frames = root.querySelectorAll('iframe'), icons = root.querySelectorAll('.ans-job-icon');
+    reviewedWork(frames[1]); workPage(frames[3], '<div class="questionLi">Pending work two</div>', true); workPage(frames[5], '<div class="questionLi">Pending work three</div>', true);
+    let clicks = 0; root.querySelector('button').onclick = () => clicks++;
+    await clock(async (advance) => {
+      const state = track(api.chapterLoop()); await advance(10000);
+      assert(calls.join() === 'video' && !clicks, 'reviewed work blocked the next pending video');
+      icons[2].setAttribute('aria-label', '任务点已完成'); await advance(3000);
+      assert(calls.join() === 'video,work' && !clicks, 'second pending work was missed or chapter jumped early');
+      icons[3].setAttribute('aria-label', '任务点已完成'); await advance(3000);
+      assert(calls.join() === 'video,work,work' && !clicks, 'third work order incorrect');
+      icons[5].setAttribute('aria-label', '任务点已完成'); await advance(5000);
+      assert(state.done && state.value === true && clicks === 1, 'chapter did not finish after all pending tasks');
+    });
+  });
+  await test('direct work processing skips a reviewed task without attempting answers again', async (make, calls, stubs) => {
+    const root = make(taskHTML('work'));
+    const frame = root.querySelector('iframe'); reviewedWork(frame); stubs.enableRealWork();
+    await clock(async (advance) => {
+      const state = track(api.processChapterFrame(frame, window)); await advance(2000);
+      assert(state.done && !state.error && !calls.length, 'reviewed task entered answering or completion timeout');
+    });
+  });
   await test('document scrolls an inner panView div progressively and emits scroll events', async (make) => {
     const root = make(taskHTML('pdf'));
     const frame = root.querySelector('iframe'), { box } = scrollPage(frame);

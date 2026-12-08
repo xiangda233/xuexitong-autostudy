@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         学习通刷课助手
 // @namespace    cx-auto-study
-// @version      1.0.28
+// @version      1.0.30
 // @description  学习通任务点自动完成:视频/音频原速静音连播、自动切章、弹题与章节测验自动答题(字体加密自动解密 + DeepSeek AI 作答)、文档/图片任务处理、拟人化防检测
 // @author       cx-auto-study contributors
 // @license      MIT
@@ -412,7 +412,7 @@
       '#cxCfgPanel button#cfgClose:active{background:linear-gradient(rgba(0,0,0,0.12),rgba(0,0,0,0.12)),linear-gradient(rgba(240,155,196,0.4),rgba(228,145,184,0.32))}';
     document.head.appendChild(style);
     document.body.appendChild(logPanel);
-    log('刷课助手 v' + scriptVersion() + ' / 完整 DOM 诊断导出 已加载');
+    log('刷课助手 v' + scriptVersion() + ' / 同页多任务队列修复 已加载');
     document.getElementById('cxCfgBtn').addEventListener('click', showConfigUI);
     document.getElementById('cxRunBtn').addEventListener('click', togglePause);
     document.getElementById('cxAnswerNow').addEventListener('click', answerNow);
@@ -1296,7 +1296,7 @@
     if (button) { button.disabled = true; button.textContent = '正在采集网页元素…'; }
     try {
     const scan = scanQuestionFrames();
-    const data = { time: new Date().toISOString(), version: scriptVersion(), build: 'full-dom-diagnostics-1',
+    const data = { time: new Date().toISOString(), version: scriptVersion(), build: 'same-page-task-queue-fix-1',
       aiConfigured: !!(CONFIG.aiEnabled && CONFIG.aiKey), inaccessibleFrames: scan.inaccessible,
       ai: { model: CONFIG.aiModel, visionModel: CONFIG.aiVisionModel, requests: aiChecks.slice() },
       taskConfig: { autoVideo: CONFIG.autoVideo, autoVideoEnd: CONFIG.autoVideoEnd,
@@ -2810,7 +2810,10 @@ function listFontFaces(doc           = document)                 {
     if (!icon) return false;
     const label = (icon.getAttribute('aria-label') || '').replace(/\s+/g, '');
     // 无障碍状态比样式类优先，明确未完成时不能因 clear 类跳过播放。
-    if (/未完成|未通过|待完成|待学习|未学习|进行中/.test(label)) return false;
+    if (/未完成|未通过|待完成|待学习|未学习|进行中/.test(label)) {
+      const frame = taskFrameForIcon(icon);
+      return workFrameReviewed(frame, icon) || videoFrameReportsComplete(frame);
+    }
     if (label === '任务点已完成') return true;
     return icon.classList.contains('ans-job-icon-clear') || icon.classList.contains('ans-job-finished') ||
       !!icon.parentElement?.classList.contains('ans-job-finished');
@@ -2845,6 +2848,44 @@ function listFontFaces(doc           = document)                 {
     if (!scope || !scope.isConnected) return false;
     const icons = scope.querySelectorAll('.ans-job-icon');
     return icons.length === 1 && isJobComplete(icons[0]);
+  }
+
+  function videoFrameReportsComplete(iframe, context = null) {
+    if (!iframe || iframe.isConnected === false) return false;
+    const src = iframe.getAttribute?.('src') || '';
+    if (src ? !/\/modules\/video\//.test(src) : !context) return false;
+    if (!taskJobScope(iframe)) return false;
+    try {
+      const win = iframe.contentWindow;
+      if (typeof win.isUnFinishJob !== 'function' || win.isUnFinishJob() !== false) return false;
+      const found = context || findVideoPlayer(win);
+      if (!found) return false;
+      const duration = Number(found.player.duration?.());
+      // 页面尚未取得媒体元数据时，默认 false 不作为完成证据。
+      return found.media.readyState >= 1 || (Number.isFinite(duration) && duration > 0);
+    } catch (_) { return false; }
+  }
+
+  // 部分测验已批阅、独立任务容器已完成，但图标 aria-label 仍保留旧值。
+  // 两项证据须属于同一个 work 模块；不把父层样式用于跳过未完成视频。
+  function workFrameReviewed(iframe, icon = null) {
+    if (!iframe?.isConnected || !/\/modules\/work\//.test(iframe.getAttribute('src') || '')) return false;
+    const scope = taskJobScope(iframe, icon);
+    if (!scope?.classList.contains('ans-job-finished')) return false;
+    const pending = [{ win: iframe.contentWindow, depth: 0 }], seen = new Set();
+    while (pending.length) {
+      const { win, depth } = pending.pop();
+      try {
+        const doc = win.document;
+        if (!doc || doc.readyState !== 'complete' || seen.has(doc)) continue;
+        seen.add(doc);
+        const path = new URL(doc.URL, doc.baseURI).pathname;
+        if (/\/(?:mooc-ans\/|mooc2-ans\/)?work\/selectWorkQuestionYiPiYue\/?$/i.test(path) &&
+            doc.querySelector('.TiMu, .questionLi')) return true;
+        if (depth < 4) for (const child of doc.querySelectorAll('iframe')) pending.push({ win: child.contentWindow, depth: depth + 1 });
+      } catch (_) { /* 页面加载或切换时保留未完成状态 */ }
+    }
+    return false;
   }
 
   // 只读取页面实际显示的提示，排除日志面板、隐藏模板和脚本源码。
@@ -2892,7 +2933,7 @@ function listFontFaces(doc           = document)                 {
         if (!scope?.isConnected) throw new Error('任务页面已切换，停止当前扫描');
       }
       if (!scope) scope = taskJobScope(iframe, icon);
-      return scopeJobComplete(scope);
+      return scopeJobComplete(scope) || videoFrameReportsComplete(iframe);
     }, '尚未收到任务点已完成标记');
     log('✓ 平台已确认任务点完成', 'ok');
   }
@@ -3043,6 +3084,13 @@ function listFontFaces(doc           = document)                 {
       return !!found;
     }, '视频播放器仍在加载', timingMs('taskLoadTimeoutSeconds'));
     const { player, win, media, kind } = found;
+    const moduleDocument = iframe.contentDocument, chapterDocument = outerWin?.document, playerDocument = win.document;
+    const contextActive = () => {
+      try {
+        return iframe.isConnected !== false && media.isConnected !== false && iframe.contentDocument === moduleDocument &&
+          win.document === playerDocument && (!outerWin || outerWin.document === chapterDocument);
+      } catch (_) { return false; }
+    };
     let lastPlayError = '';
     const playVideo = () => {
       const report = (error) => {
@@ -3060,7 +3108,7 @@ function listFontFaces(doc           = document)                 {
     log(`▶ 开始播放视频(${kind}, 静音, ${CONFIG.speed}x 原速)`, 'ok');
     const playbackStartedAt = Date.now();
     const jobScope = taskJobScope(iframe);
-    const isComplete = () => scopeJobComplete(jobScope || taskJobScope(iframe));
+    const isComplete = () => scopeJobComplete(jobScope || taskJobScope(iframe)) || videoFrameReportsComplete(iframe, found);
     const endJump = createVideoEndJump(player, win, CONFIG.autoVideoEnd, Date.now(), isComplete);
     await new Promise((resolve, reject) => {
       let finished = false;
@@ -3069,6 +3117,7 @@ function listFontFaces(doc           = document)                 {
       let endedAt = null;
       const onEnded = () => {
         if (finished) return;
+        if (!contextActive()) { finish(new Error('视频播放器页面已切换')); return; }
         if (endedAt === null) endedAt = Date.now();
         endJump.handleEnded();
         log('视频播放结束，等待任务点完成标记');
@@ -3086,7 +3135,7 @@ function listFontFaces(doc           = document)                 {
         quizBusy = true;
         try {
           if (PAUSED) { finish(new Error('已暂停，保留当前视频任务')); return; }
-          if (iframe.isConnected === false || media.isConnected === false) { finish(new Error('视频播放器页面已切换')); return; }
+          if (!contextActive()) { finish(new Error('视频播放器页面已切换')); return; }
           if (jobScope && !jobScope.isConnected) { finish(new Error('视频任务页面已切换')); return; }
           if (isComplete()) {
             log('学习通报告本任务点已完成', 'ok');
@@ -3356,12 +3405,14 @@ function listFontFaces(doc           = document)                 {
   async function workTask(iframe) {
     if (manualBusy) return;
     await waitIframeLoaded(iframe);
+    if (workFrameReviewed(iframe)) return;
     const outerWin = iframe.contentWindow;
     await waitTaskState(() => quizNotCreated(outerWin) || outerWin.document.querySelector('iframe'),
       '测验内容仍在加载', timingMs('taskLoadTimeoutSeconds'));
     if (quizNotCreated(outerWin)) return;
     const innerIframe = outerWin.document.querySelector('iframe');
     await waitIframeLoaded(innerIframe);
+    if (workFrameReviewed(iframe)) return;
     const win = innerIframe.contentWindow;
     await waitTaskState(() => quizNotCreated(win) || win.document.querySelector('.TiMu, .questionLi'),
       '测验题目仍在加载', timingMs('taskLoadTimeoutSeconds'));
@@ -3622,6 +3673,10 @@ function listFontFaces(doc           = document)                 {
 
   async function processChapterFrame(iframe, cardsWin, icon = null) {
     if (PAUSED) throw new Error('已暂停，保留当前任务');
+    if (workFrameReviewed(iframe, icon)) {
+      log('测验已批阅且对应任务容器已完成，继续下一个任务点', 'ok');
+      return;
+    }
     const src = iframe.getAttribute('src') || '';
     let info = {};
     try { info = JSON.parse(iframe.getAttribute('data') || '{}'); } catch (_) { /* ignore */ }
@@ -3650,34 +3705,53 @@ function listFontFaces(doc           = document)                 {
   }
 
   async function processChapterIcons(cardsWin, expectedDoc) {
-    const processed = new Set();
+    const processed = new Set(), attemptedFrames = new Set(), failures = [];
+    const attempt = async (iframe, icon = null) => {
+      attemptedFrames.add(iframe);
+      try { await processChapterFrame(iframe, cardsWin, icon); }
+      catch (error) {
+        if (PAUSED || dailyLimitReached || cardsWin.document !== expectedDoc) throw error;
+        failures.push(error.message);
+        log('当前任务暂未完成：' + error.message + '；继续检查本页其他任务，稍后重试此项', 'warn');
+      }
+    };
     while (true) {
       if (PAUSED) throw new Error('已暂停，保留当前章节');
       if (cardsWin.document !== expectedDoc) throw new Error('章节已切换，停止原章节扫描');
       const icons = Array.from(expectedDoc.querySelectorAll('.ans-job-icon'));
-      const icon = icons.find((item) => !isJobComplete(item) && !workFrameNotCreated(taskFrameForIcon(item)));
+      const icon = icons.find((item) => !processed.has(item) && !isJobComplete(item) && !workFrameNotCreated(taskFrameForIcon(item)));
       if (!icon) {
         // 图标列表不能代替模块列表：延迟插入或没有图标的视频也必须进入处理。
-        const orphan = chapterModuleFrames(cardsWin).find((frame) => !scopeJobComplete(taskJobScope(frame)) && !workFrameNotCreated(frame));
+        const frames = chapterModuleFrames(cardsWin);
+        const orphan = frames.find((frame) => !attemptedFrames.has(frame) && !scopeJobComplete(taskJobScope(frame)) && !videoFrameReportsComplete(frame) && !workFrameNotCreated(frame));
         if (!orphan) {
-          if (!icons.length && !chapterModuleFrames(cardsWin).some(workFrameNotCreated)) throw new Error('任务点标记尚未加载，保留当前章节');
+          const pending = icons.some((item) => !isJobComplete(item) && !workFrameNotCreated(taskFrameForIcon(item))) ||
+            frames.some((frame) => !scopeJobComplete(taskJobScope(frame)) && !videoFrameReportsComplete(frame) && !workFrameNotCreated(frame));
+          if (pending) throw new Error('本页其他任务已检查，仍有未完成任务等待重试' + (failures.length ? '：' + failures.join('；') : ''));
+          if (!icons.length && !frames.some(workFrameNotCreated)) throw new Error('任务点标记尚未加载，保留当前章节');
           return;
         }
         log('发现尚未确认完成的模块，补充扫描: ' + (orphan.getAttribute('src') || ''), 'warn');
-        await processChapterFrame(orphan, cardsWin);
+        await attempt(orphan);
         continue;
       }
-      if (processed.has(icon)) throw new Error('任务完成状态发生变化，保留当前章节重试');
-      const root = icon.parentElement;
-      await waitTaskState(() => {
-        if (cardsWin.document !== expectedDoc || !root?.isConnected) throw new Error('任务页面已切换');
-        const frame = taskFrameForIcon(icon);
-        const src = frame?.getAttribute('src') || '';
-        return frame && src && src !== 'about:blank';
-      }, '任务模块仍在加载', timingMs('taskLoadTimeoutSeconds'));
-      const iframe = taskFrameForIcon(icon);
-      await processChapterFrame(iframe, cardsWin, icon);
       processed.add(icon);
+      const root = icon.parentElement;
+      try {
+        await waitTaskState(() => {
+          if (cardsWin.document !== expectedDoc || !root?.isConnected) throw new Error('任务页面已切换');
+          const frame = taskFrameForIcon(icon);
+          const src = frame?.getAttribute('src') || '';
+          return frame && src && src !== 'about:blank';
+        }, '任务模块仍在加载', timingMs('taskLoadTimeoutSeconds'));
+      } catch (error) {
+        if (PAUSED || cardsWin.document !== expectedDoc) throw error;
+        failures.push(error.message);
+        log('任务模块暂未就绪：' + error.message + '；继续检查本页其他任务', 'warn');
+        continue;
+      }
+      const iframe = taskFrameForIcon(icon);
+      await attempt(iframe, icon);
       // 完成后重新读取列表，包含延迟出现及被重新渲染的任务点。
     }
   }

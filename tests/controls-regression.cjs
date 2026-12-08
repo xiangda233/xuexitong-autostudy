@@ -230,7 +230,7 @@ async function runTests() {
       assert(jump.state.stage === 'fallback' && writes.join() === '119,5', 'playback was left at last second');
     }
   });
-  await test('videoTask waits for platform confirmation and removes its ended listener', async () => {
+  await test('videoTask accepts its own loaded platform completion callback and removes its ended listener', async () => {
     const originalSet = window.setInterval, originalClear = window.clearInterval, originalNow = Date.now;
     const timers = new Map();
     let sequence = 0, now = 0, complete = false, paused = false, ended, offCount = 0;
@@ -265,13 +265,8 @@ async function runTests() {
       complete = true;
       ended();
       await advance();
-      assert(!resolved, 'player callback replaced the required task marker');
-      root.firstElementChild.classList.add('ans-job-icon-clear');
-      root.firstElementChild.setAttribute('aria-label', '任务点已完成');
-      now = 2000;
-      await advance();
       await task;
-      assert(resolved && offCount === 1 && !timers.size, 'listener or timer retained after completion');
+      assert(resolved && offCount === 1 && !timers.size && root.firstElementChild.getAttribute('aria-label') === '任务点未完成', 'callback was ignored or listener/timer retained');
     } finally {
       root.remove();
       window.setInterval = originalSet; window.clearInterval = originalClear; Date.now = originalNow;
