@@ -11,20 +11,23 @@ window.testApi = { isJobComplete, taskJobScope, scopeJobComplete, platformVideoL
   scrollDocumentTree, requestDocumentScroll, installDocumentScrollWorker,
   chapterLoop, startWatch,
   setPaused(value) { PAUSED = value; },
-  resetWatch() { running = false; lastIframeUrl = ''; nextScanAt = 0; },
+  resetWatch() { running = false; lastIframeUrl = ''; lastIframeDoc = null; idlePageWatch = null; nextScanAt = 0; taskStallTimes = new WeakMap(); },
   setConfig(value) { Object.assign(CONFIG, value); },
   stubTasks() {
-    const old = { videoTask, audioTask, pdfTask, imageTask, workTask, initPanel };
+    const old = { videoTask, audioTask, pdfTask, imageTask, workTask, initPanel, getAnswers };
     const calls = [];
     const failures = new Map();
-    const record = (type) => async (frame) => { calls.push(type); if (failures.has(frame)) throw new Error(failures.get(frame)); };
+    const hangs = new Set();
+    const record = (type) => async (frame) => { calls.push(type); if (hangs.has(frame)) await new Promise(() => {}); if (failures.has(frame)) throw new Error(failures.get(frame)); };
     videoTask = record('video');
     audioTask = record('audio');
     pdfTask = record('pdf');
     imageTask = record('image');
     workTask = record('work');
     initPanel = () => {};
-    return { calls, fail(frame, message) { if (message) failures.set(frame, message); else failures.delete(frame); }, enableRealVideo() { videoTask = old.videoTask; }, enableRealWork() { workTask = old.workTask; }, enableRealPdf() { pdfTask = old.pdfTask; }, restore() { ({ videoTask, audioTask, pdfTask, imageTask, workTask, initPanel } = old); } };
+    return { calls, hang(frame) { hangs.add(frame); },
+      deferAnswers() { const requests = []; getAnswers = () => new Promise((resolve) => requests.push(resolve)); return requests; },
+      fail(frame, message) { if (message) failures.set(frame, message); else failures.delete(frame); }, enableRealVideo() { videoTask = old.videoTask; }, enableRealWork() { workTask = old.workTask; }, enableRealPdf() { pdfTask = old.pdfTask; }, restore() { ({ videoTask, audioTask, pdfTask, imageTask, workTask, initPanel, getAnswers } = old); } };
   }
 };\n})();`;
 
@@ -36,6 +39,8 @@ async function runTests() {
     const el = document.createElement('section'); el.innerHTML = html; document.body.append(el); return el;
   };
   const taskHTML = (type, complete = false) => `<div class="task"><div class="ans-job-icon ${complete ? 'ans-job-icon-clear' : ''}" aria-label="${complete ? '任务点已完成' : '任务点未完成'}"></div><iframe src="about:blank#/ananas/modules/${type}/index.html"></iframe></div>`;
+  // Synthetic structure matching a resource attachment: _jobid exists even when no task was assigned.
+  const supplementHTML = () => '<div class="ans-attach-ct"><iframe src="about:blank#/ananas/modules/pdf/index.html" data=\'{"objectid":"fixture-document","name":"Supplement.pptx","_jobid":"fixture-resource"}\'></iframe></div>';
   const track = (promise) => {
     const state = { done: false, error: null, value: null };
     promise.then((value) => { state.done = true; state.value = value; }, (error) => { state.done = true; state.error = error; });
@@ -571,12 +576,14 @@ async function runTests() {
     const state = track(api.processChapterFrame(root.querySelector('iframe'), window)); await flush();
     assert(state.error?.message.includes('已达上限') && !calls.length, 'actual limit was ignored');
   });
-  await test('empty chapter never clicks next even after the loading timeout', async (make) => {
+  await test('empty chapter stays before three minutes and then uses the page fallback', async (make) => {
     const root = make('<button class="nextChapter">next</button>'); chapter(root);
     let clicks = 0; root.querySelector('button').onclick = () => clicks++;
     await clock(async (advance) => {
-      const state = track(api.chapterLoop()); await advance(185000);
-      assert(state.done && state.value === false && !clicks, 'empty chapter skipped forward');
+      const state = track(api.chapterLoop()); await advance(179000);
+      assert(!state.done && !clicks, 'empty chapter skipped before three minutes');
+      await advance(3000);
+      assert(state.done && state.value === true && clicks === 1, 'empty chapter fallback did not navigate');
     });
   });
   await test('explicit visible no-content chapter advances immediately without the task timeout', async (make, calls) => {
@@ -645,12 +652,63 @@ async function runTests() {
       assert(state.done && state.value === true && clicks === 1, 'chapter failed to advance after confirmation');
     });
   });
-  await test('new card without a task marker stays on the current section', async (make, calls) => {
+  await test('new card without a task marker uses fallback only after three minutes', async (make, calls) => {
     const root = make('<iframe src="about:blank#/ananas/modules/pdf/index.html"></iframe><button class="nextChapter">next</button>'); chapter(root);
     let clicks = 0; root.querySelector('button').onclick = () => clicks++;
     await clock(async (advance) => {
-      const state = track(api.chapterLoop()); await advance(190000);
-      assert(calls.join() === 'pdf' && state.value === false && !clicks, 'no-marker card advanced');
+      const state = track(api.chapterLoop()); await advance(179000);
+      assert(calls.join() === 'pdf' && !state.done && !clicks, 'no-marker card advanced too early');
+      await advance(10000);
+      assert(state.done && state.value === true && clicks === 1, 'no-marker fallback did not advance');
+    });
+  });
+  await test('completed video with a supplementary PPT advances without waiting for a nonexistent marker', async (make, calls) => {
+    const root = make(taskHTML('video', true) + supplementHTML() + '<button class="nextChapter">next</button>'); chapter(root);
+    let clicks = 0; root.querySelector('button').onclick = () => clicks++;
+    await clock(async (advance) => {
+      const state = track(api.chapterLoop()); await advance(10000);
+      assert(state.done && state.value === true && clicks === 1 && !calls.length, 'supplement blocked completed video');
+      assert(root.querySelectorAll('.ans-job-icon').length === 1, 'supplement gained a fabricated completion marker');
+    });
+  });
+  await test('supplementary PPT never permits navigation past an unfinished video', async (make, calls) => {
+    const root = make(taskHTML('video') + supplementHTML() + '<button class="nextChapter">next</button>'); chapter(root);
+    let clicks = 0; root.querySelector('button').onclick = () => clicks++;
+    await clock(async (advance) => {
+      const state = track(api.chapterLoop()); await advance(10000);
+      assert(calls.join() === 'video' && !state.done && !clicks, 'unfinished video was skipped');
+      root.querySelector('.ans-job-icon').setAttribute('aria-label', '任务点已完成'); await advance(6000);
+      assert(state.done && state.value === true && clicks === 1 && calls.join() === 'video', 'supplement blocked confirmed video');
+    });
+  });
+  for (const kind of ['attribute', 'metadata', 'icon', 'unknown', 'malformed', 'video']) {
+    await test('resource-shaped attachment with ' + kind + ' evidence stays pending', async (make, calls) => {
+      const root = make(taskHTML('video', true) + supplementHTML() + '<button class="nextChapter">next</button>'); chapter(root);
+      const frame = root.querySelectorAll('iframe')[1];
+      if (kind === 'attribute') frame.setAttribute('jobid', 'fixture-task');
+      if (kind === 'metadata') frame.setAttribute('data', JSON.stringify({ objectid: 'fixture-document', _jobid: 'resource', jobid: 'fixture-task' }));
+      if (kind === 'icon') frame.insertAdjacentHTML('beforebegin', '<div class="ans-job-icon" aria-label="任务点未完成"></div>');
+      if (kind === 'unknown') frame.removeAttribute('data');
+      if (kind === 'malformed') frame.setAttribute('data', '{');
+      if (kind === 'video') frame.setAttribute('src', 'about:blank#/ananas/modules/video/index.html');
+      let clicks = 0; root.querySelector('button').onclick = () => clicks++;
+      api.setConfig({ taskConfirmTimeoutSeconds: 4 });
+      await clock(async (advance) => {
+        const state = track(api.chapterLoop()); await advance(16000);
+        assert(state.done && state.value === false && !clicks && calls.length === 1, 'required or ambiguous attachment was skipped');
+      });
+    });
+  }
+  await test('a late task icon on a supplement cancels chapter completion until confirmed', async (make, calls) => {
+    const root = make(taskHTML('video', true) + supplementHTML() + '<button class="nextChapter">next</button>'); chapter(root);
+    const frame = root.querySelectorAll('iframe')[1];
+    let clicks = 0; root.querySelector('button').onclick = () => clicks++;
+    await clock(async (advance) => {
+      const state = track(api.chapterLoop()); await advance(4000);
+      frame.insertAdjacentHTML('beforebegin', '<div class="ans-job-icon" aria-label="任务点未完成"></div>');
+      await advance(6000); assert(!state.done && !clicks, 'late task icon was ignored');
+      frame.previousElementSibling.setAttribute('aria-label', '任务点已完成'); await advance(5000);
+      assert(state.done && state.value === true && clicks === 1, 'late confirmed task remained blocked');
     });
   });
   await test('watcher retries the same chapter after lag timeout instead of losing its URL', async (make, calls) => {
@@ -661,6 +719,181 @@ async function runTests() {
       await advance(40000);
       assert(calls.join() === 'pdf', 'same URL was never retried');
       api.setPaused(true); await advance(1000);
+    });
+  });
+  await test('three-minute fallback skips only the stalled task and starts the next task on the same page', async (make, calls, stubs) => {
+    const root = make(taskHTML('pdf') + taskHTML('work') + '<button class="nextChapter">next</button>'); chapter(root);
+    stubs.hang(root.querySelector('iframe'));
+    let clicks = 0; root.querySelector('button').onclick = () => clicks++;
+    await clock(async (advance) => {
+      const state = track(api.chapterLoop()); await advance(179000);
+      assert(calls.join() === 'pdf' && !clicks, 'task skipped before its three-minute deadline');
+      await advance(7000);
+      assert(calls.join() === 'pdf,work' && !state.done && !clicks, 'next same-page task was not started');
+      const icons = root.querySelectorAll('.ans-job-icon');
+      assert(!api.isJobComplete(icons[0]), 'fallback forged platform completion');
+      icons[1].setAttribute('aria-label', '任务点已完成'); await advance(6000);
+      assert(state.done && state.value === true && clicks === 1, 'fallback did not advance after the remaining task completed');
+    });
+  });
+  await test('a real video with advancing playback remains on the page for more than three minutes', async (make, calls, stubs) => {
+    const root = make(taskHTML('video') + '<button class="nextChapter">next</button>'); chapter(root);
+    const frame = root.querySelector('iframe'); callbackVideo(frame, false, 3600);
+    frame.contentDocument.querySelector('video').player.currentTime = () => Date.now() / 1000;
+    stubs.enableRealVideo(); api.setConfig({ autoVideoEnd: false });
+    let clicks = 0; root.querySelector('button').onclick = () => clicks++;
+    await clock(async (advance) => {
+      const state = track(api.chapterLoop()); await advance(600000);
+      assert(!state.done && !clicks, 'advancing video was interrupted');
+      api.setPaused(true); await advance(3000);
+      assert(state.done && state.value === false && !clicks, 'pause failed to stop the real video task');
+    });
+  });
+  await test('a completed video loses the playback exception and forces navigation after three more minutes', async (make, calls, stubs) => {
+    const root = make(taskHTML('video') + '<button class="nextChapter">next</button>'); chapter(root);
+    const frame = root.querySelector('iframe'); callbackVideo(frame, false, 3600);
+    frame.contentDocument.querySelector('video').player.currentTime = () => Date.now() / 1000;
+    stubs.hang(frame);
+    let clicks = 0; root.querySelector('button').onclick = () => clicks++;
+    await clock(async (advance) => {
+      const state = track(api.chapterLoop()); await advance(240000);
+      assert(!state.done && !clicks, 'playing video was skipped');
+      root.querySelector('.ans-job-icon').setAttribute('aria-label', '任务点已完成');
+      await advance(179000); assert(!state.done && !clicks, 'completed video skipped before three minutes');
+      await advance(8000);
+      assert(state.done && state.value === true && clicks === 1, 'completed but stuck video remained exempt');
+    });
+  });
+  await test('a frozen video is not protected by a stale playing flag', async (make, calls, stubs) => {
+    const root = make(taskHTML('video') + '<button class="nextChapter">next</button>'); chapter(root);
+    const frame = root.querySelector('iframe'); callbackVideo(frame, false, 3600);
+    frame.contentDocument.querySelector('video').player.currentTime = () => 12;
+    stubs.hang(frame);
+    let clicks = 0; root.querySelector('button').onclick = () => clicks++;
+    await clock(async (advance) => {
+      const state = track(api.chapterLoop()); await advance(190000);
+      assert(state.done && state.value === true && clicks === 1, 'frozen playback prevented fallback');
+      assert(!api.isJobComplete(root.querySelector('.ans-job-icon')), 'frozen video gained completion');
+    });
+  });
+  await test('fallback stops the real frozen player and removes its event listener', async (make, calls, stubs) => {
+    const root = make(taskHTML('video') + '<button class="nextChapter">next</button>'); chapter(root);
+    const frame = root.querySelector('iframe'); callbackVideo(frame, false, 3600);
+    const player = frame.contentDocument.querySelector('video').player;
+    let pauses = 0, attached = 0;
+    player.currentTime = () => 12;
+    player.on = () => attached++; player.off = () => attached--; player.pause = () => pauses++;
+    stubs.enableRealVideo(); api.setConfig({ autoVideoEnd: false });
+    let clicks = 0; root.querySelector('button').onclick = () => clicks++;
+    await clock(async (advance) => {
+      const state = track(api.chapterLoop()); await advance(190000);
+      assert(state.done && state.value === true && clicks === 1 && pauses === 1 && attached === 0, 'old player or listener survived fallback');
+    });
+  });
+  await test('short failures and retries retain the three-minute deadline', async (make, calls, stubs) => {
+    const root = make(taskHTML('pdf') + '<button class="nextChapter">next</button>'); chapter(root);
+    stubs.fail(root.querySelector('iframe'), 'synthetic short failure');
+    api.setConfig({ taskRetrySeconds: 5 });
+    let clicks = 0; root.querySelector('button').onclick = () => clicks++;
+    await clock(async (advance) => {
+      api.startWatch(); await advance(179000);
+      assert(calls.length > 2 && !clicks, 'short failures skipped too early or never retried');
+      await advance(20000); assert(clicks === 1, 'retries reset the stalled task deadline');
+      api.setPaused(true); await advance(3000);
+    });
+  });
+  await test('idle engine retries navigation when a completed page stays open for three minutes', async (make) => {
+    const root = make(taskHTML('video', true) + '<button class="nextChapter">next</button>'); chapter(root);
+    let clicks = 0; root.querySelector('button').onclick = () => clicks++;
+    await clock(async (advance) => {
+      api.startWatch(); await advance(10000); assert(clicks === 1, 'initial completed chapter did not navigate');
+      await advance(175000); assert(clicks === 1, 'idle fallback fired before three minutes');
+      await advance(15000); assert(clicks === 2, 'idle page stayed stuck after a failed navigation click');
+      api.setPaused(true); await advance(200000); assert(clicks === 2, 'paused idle engine kept navigating');
+    });
+  });
+  await test('idle page watchdog also protects playback and stops protecting a completed video', async (make) => {
+    const root = make(taskHTML('video', true) + '<button class="nextChapter">next</button>'); chapter(root);
+    const frame = root.querySelector('iframe'); callbackVideo(frame, false, 3600);
+    frame.contentDocument.querySelector('video').player.currentTime = () => Date.now() / 1000;
+    let clicks = 0; root.querySelector('button').onclick = () => clicks++;
+    await clock(async (advance) => {
+      api.startWatch(); await advance(10000); assert(clicks === 1, 'initial completed page was not idle');
+      root.querySelector('.ans-job-icon').setAttribute('aria-label', '任务点未完成');
+      await advance(600000); assert(clicks === 1, 'idle watchdog interrupted advancing unfinished video');
+      root.querySelector('.ans-job-icon').setAttribute('aria-label', '任务点已完成');
+      await advance(179000); assert(clicks === 1, 'idle completed-video grace period was shortened');
+      await advance(10000); assert(clicks === 2, 'idle completed video stayed exempt');
+      api.setPaused(true); await advance(3000);
+    });
+  });
+  await test('pause cancels fallback and resuming starts a fresh three-minute window', async (make, calls, stubs) => {
+    const root = make(taskHTML('pdf') + '<button class="nextChapter">next</button>'); chapter(root);
+    stubs.hang(root.querySelector('iframe'));
+    let clicks = 0; root.querySelector('button').onclick = () => clicks++;
+    await clock(async (advance) => {
+      const first = track(api.chapterLoop()); await advance(170000);
+      api.setPaused(true); await advance(40000);
+      assert(first.done && first.value === false && !clicks, 'pause allowed fallback navigation');
+      api.setPaused(false); const second = track(api.chapterLoop()); await advance(179000);
+      assert(!second.done && !clicks, 'resume inherited the paused task deadline');
+      await advance(10000); assert(second.done && second.value === true && clicks === 1, 'resumed task never used fallback');
+    });
+  });
+  await test('disabled automatic navigation prevents fallback from skipping pending completion', async (make, calls, stubs) => {
+    const root = make(taskHTML('pdf') + taskHTML('work') + '<button class="nextChapter">next</button>'); chapter(root);
+    stubs.hang(root.querySelector('iframe')); api.setConfig({ autoJump: false });
+    let clicks = 0; root.querySelector('button').onclick = () => clicks++;
+    await clock(async (advance) => {
+      const state = track(api.chapterLoop()); await advance(400000);
+      assert(state.done && state.value === false && !clicks, 'disabled navigation was overridden');
+      assert(!api.isJobComplete(root.querySelector('.ans-job-icon')), 'fallback marked disabled task complete');
+    });
+  });
+  await test('a module that never loads is skipped even when its configured timeout is longer', async (make, calls) => {
+    const root = make('<div><div class="ans-job-icon" aria-label="任务点未完成"></div></div>' + taskHTML('work') + '<button class="nextChapter">next</button>'); chapter(root);
+    api.setConfig({ taskLoadTimeoutSeconds: 600 });
+    let clicks = 0; root.querySelector('button').onclick = () => clicks++;
+    await clock(async (advance) => {
+      const state = track(api.chapterLoop()); await advance(190000);
+      assert(calls.join() === 'work' && !clicks && !state.done, 'missing module blocked the next task');
+      root.querySelectorAll('.ans-job-icon')[1].setAttribute('aria-label', '任务点已完成'); await advance(6000);
+      assert(state.done && state.value === true && clicks === 1, 'missing-module fallback remained blocked');
+    });
+  });
+  await test('missing chapter iframe still has a three-minute page fallback', async (make) => {
+    const root = make('<button class="nextChapter">next</button>');
+    api.setConfig({ taskLoadTimeoutSeconds: 600 });
+    let clicks = 0; root.querySelector('button').onclick = () => clicks++;
+    await clock(async (advance) => {
+      const state = track(api.chapterLoop()); await advance(179000); assert(!clicks && !state.done, 'missing iframe skipped too early');
+      await advance(3000); assert(state.done && state.value === true && clicks === 1, 'missing iframe prevented fallback');
+    });
+  });
+  await test('changing chapters cancels a stalled task without navigating the new page', async (make, calls, stubs) => {
+    const root = make(taskHTML('pdf') + '<button class="nextChapter">next</button>'); const cards = chapter(root);
+    stubs.hang(root.querySelector('iframe'));
+    let clicks = 0; root.querySelector('button').onclick = () => clicks++;
+    await clock(async (advance) => {
+      const state = track(api.chapterLoop()); await advance(10000);
+      cards.contentWindow.document = document.implementation.createHTMLDocument('next fixture');
+      await advance(190000);
+      assert(state.done && state.value === false && !clicks, 'old task navigated a replacement chapter');
+    });
+  });
+  await test('late AI answers after fallback never fill or submit the skipped work', async (make, calls, stubs) => {
+    const root = make(taskHTML('work') + '<button class="nextChapter">next</button>'); chapter(root);
+    const frame = root.querySelector('iframe');
+    const doc = workPage(frame, '<div class="TiMu"><div class="Zy_TItle">Synthetic question?</div><input name="answertype1" value="0"><ul><li><input type="radio" name="choice"><span class="after">Alpha</span></li><li><input type="radio" name="choice"><span class="after">Beta</span></li></ul></div>', true);
+    stubs.enableRealWork(); const answers = stubs.deferAnswers();
+    api.setConfig({ answerIntervalMin: 0, answerIntervalMax: 0, autoSubmit: true, minAccuracy: 0, submitDelayMin: 0, submitDelayMax: 0 });
+    let clicks = 0, submits = 0; root.querySelector('button').onclick = () => clicks++;
+    doc.defaultView.submitWork = () => submits++;
+    await clock(async (advance) => {
+      const state = track(api.chapterLoop()); await advance(10000); assert(answers.length === 1, 'AI request did not start');
+      await advance(180000); assert(state.done && state.value === true && clicks === 1, 'pending AI blocked fallback');
+      answers[0](['A']); await advance(10000);
+      assert(!doc.querySelector('input[type=radio]:checked') && !submits, 'late AI response changed skipped work');
     });
   });
   await test('configured retry interval and stable wait take effect in the watcher', async (make, calls) => {
