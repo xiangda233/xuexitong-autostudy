@@ -109,9 +109,14 @@ async function runTests() {
   };
   const callbackVideo = (frame, complete = false, duration = 120) => {
     const doc = workPage(frame, '<video></video>');
-    const state = { complete, duration, playCalls: 0 };
+    const state = { complete, duration, time: null, playCalls: 0 };
+    Object.defineProperties(doc.querySelector('video'), {
+      duration: { configurable: true, get: () => state.duration },
+      currentTime: { configurable: true, get: () => state.time ?? (state.complete ? state.duration : 0) }
+    });
     frame.contentWindow.isUnFinishJob = () => !state.complete;
     doc.querySelector('video').player = { duration: () => state.duration, play() { state.playCalls++; }, paused: () => false,
+      currentTime: () => state.time ?? (state.complete ? state.duration : 0),
       muted() {}, playbackRate() {}, on() {}, off() {} };
     return state;
   };
@@ -123,6 +128,44 @@ async function runTests() {
   await test('an early false callback before media metadata never skips the video', (make) => {
     const root = make(taskHTML('video')); callbackVideo(root.querySelector('iframe'), true, NaN);
     assert(!api.isJobComplete(root.querySelector('.ans-job-icon')), 'unready callback skipped playback');
+  });
+  await test('loaded early completion callback at 21 of 431 seconds keeps the video pending', (make) => {
+    const root = make(taskHTML('video')); const state = callbackVideo(root.querySelector('iframe'), true, 431);
+    state.time = 21;
+    assert(!api.isJobComplete(root.querySelector('.ans-job-icon')), 'loaded callback skipped an unfinished video');
+  });
+  await test('actual native progress overrides a player cached at the end', (make) => {
+    const root = make(taskHTML('video')); const frame = root.querySelector('iframe');
+    const state = callbackVideo(frame, true, 431); state.time = 21;
+    frame.contentDocument.querySelector('video').player.currentTime = () => 431;
+    assert(!api.isJobComplete(root.querySelector('.ans-job-icon')), 'cached player end overrode native progress');
+  });
+  await test('the final fraction of a second still waits until playback actually reaches the end', (make) => {
+    const root = make(taskHTML('video')); const video = callbackVideo(root.querySelector('iframe'), true, 431);
+    video.time = 430.8;
+    assert(!api.isJobComplete(root.querySelector('.ans-job-icon')), 'near end was treated as ended');
+    video.time = 431;
+    assert(api.isJobComplete(root.querySelector('.ans-job-icon')), 'actual end was never accepted');
+  });
+  await test('early platform marker during active playback cannot end playback or disable its watchdog protection', async (make, calls, stubs) => {
+    const root = make(taskHTML('video') + '<button class="nextChapter">next</button>'); chapter(root);
+    const frame = root.querySelector('iframe'); const video = callbackVideo(frame, false, 1200);
+    const media = frame.contentDocument.querySelector('video');
+    Object.defineProperties(media, {
+      currentTime: { configurable: true, get: () => Date.now() / 1000 },
+      paused: { configurable: true, get: () => false }
+    });
+    let ended;
+    media.player.on = (name, fn) => { ended = fn; };
+    stubs.enableRealVideo(); api.setConfig({ autoVideoEnd: false });
+    let clicks = 0; root.querySelector('button').onclick = () => clicks++;
+    await clock(async (advance) => {
+      const state = track(api.chapterLoop()); await advance(10000);
+      video.complete = true; root.querySelector('.ans-job-icon').setAttribute('aria-label', '任务点已完成');
+      ended(); await advance(400000);
+      assert(!state.done && !clicks && !api.isJobComplete(root.querySelector('.ans-job-icon')), 'early completion or ended event skipped active playback');
+      api.setPaused(true); await advance(3000);
+    });
   });
   await test('a sibling video callback never completes the current video', (make) => {
     const root = make(taskHTML('video') + taskHTML('video'));
@@ -247,6 +290,71 @@ async function runTests() {
       root.querySelector('.ans-job-icon').setAttribute('aria-label', '任务点已完成');
       await advance(1000); assert(state.done && !state.error, 'platform completion did not release the document task');
     });
+  });
+  await test('book reading also scrolls its enclosing chapter container to the bottom', async (make, calls, stubs) => {
+    const root = make('<div id="chapter-scroll" style="height:120px;overflow-y:auto">' + taskHTML('innerbook') + '<div style="height:1800px">Book chapter</div></div>');
+    const frame = root.querySelector('iframe'); scrollPage(frame);
+    const outer = root.querySelector('#chapter-scroll'); let events = 0;
+    outer.addEventListener('scroll', () => events++); stubs.enableRealPdf();
+    await clock(async (advance) => {
+      const state = track(api.pdfTask(frame)); await advance(20000);
+      assert(state.done && !state.error && outer.scrollTop >= outer.scrollHeight - outer.clientHeight - 2 && events > 0, 'enclosing chapter was never scrolled to its bottom');
+    });
+  });
+  await test('book follows a replaced reader document within the same task frame', async (make, calls, stubs) => {
+    const root = make(taskHTML('innerbook')); const frame = root.querySelector('iframe'); scrollPage(frame);
+    stubs.enableRealPdf();
+    await clock(async (advance) => {
+      const state = track(api.pdfTask(frame)); await advance(500);
+      const replacement = document.implementation.createHTMLDocument('reloaded reader');
+      replacement.body.innerHTML = '<div>Reloaded reader</div>';
+      Object.defineProperty(replacement, 'URL', { value: 'https://fixture.example/book/reloaded' });
+      Object.defineProperty(replacement, 'readyState', { value: 'complete' });
+      Object.defineProperty(replacement.documentElement, 'clientHeight', { value: 100 });
+      Object.defineProperty(frame, 'contentDocument', { configurable: true, value: replacement });
+      const fakeWin = { document: replacement, getComputedStyle: window.getComputedStyle.bind(window), Event, dispatchEvent() {} };
+      Object.defineProperty(frame, 'contentWindow', { configurable: true, value: fakeWin });
+      await advance(6000);
+      assert(state.done && !state.error, 'reader reload aborted the same book task: ' + (state.error?.message || 'still pending'));
+    });
+  });
+  await test('innerbook reader is processed and waits for its own completion marker', async (make, calls, stubs) => {
+    const root = make(taskHTML('innerbook') + '<button class="nextChapter">next</button>'); chapter(root);
+    const frame = root.querySelector('iframe'), { box } = scrollPage(frame, true);
+    stubs.enableRealPdf();
+    let clicks = 0; root.querySelector('button').onclick = () => clicks++;
+    await clock(async (advance) => {
+      const state = track(api.chapterLoop()); await advance(20000);
+      assert(box.scrollTop > 0 && !state.done && !clicks, 'book reader was never processed or completed without a marker');
+      root.querySelector('.ans-job-icon').setAttribute('aria-label', '任务点已完成');
+      await advance(6000);
+      assert(state.done && state.value === true && clicks === 1, 'completed book did not release the chapter');
+    });
+  });
+  await test('innerbook without an icon is scanned and cannot be hidden by a completed sibling', async (make, calls, stubs) => {
+    const root = make(taskHTML('video', true) + '<div><iframe src="about:blank#/ananas/modules/innerbook/index.html"></iframe></div><button class="nextChapter">next</button>'); chapter(root);
+    const frame = root.querySelectorAll('iframe')[1], { box } = scrollPage(frame);
+    stubs.enableRealPdf();
+    let clicks = 0; root.querySelector('button').onclick = () => clicks++;
+    await clock(async (advance) => {
+      const state = track(api.chapterLoop()); await advance(15000);
+      assert(box.scrollTop > 0 && !state.done && !clicks, 'unmarked book was omitted from the task queue');
+      api.setPaused(true); await advance(1000);
+    });
+  });
+  await test('innerbook preview accepts the observed cross-origin innerurlNew entry', async (make) => {
+    const root = make(taskHTML('innerbook'));
+    const frame = root.querySelector('iframe'), child = frame.contentWindow;
+    const originalAttr = frame.getAttribute.bind(frame), oldPost = child.postMessage;
+    frame.getAttribute = (name) => name === 'src' ? 'https://resapi.chaoxing.com/innerurlNew?param=fixture' : originalAttr(name);
+    child.postMessage = (message, origin, ports) => ports[0].postMessage({
+      type: 'cx-document-scroll-result', id: message.id,
+      report: { targets: [{ top: 500, height: 600, viewport: 100, bottom: true }], pending: 0, inaccessible: 0 }
+    });
+    try {
+      const report = await api.requestDocumentScroll(frame, window);
+      assert(report?.targets[0].bottom && report.bridges[0].transport === 'port', 'book preview was excluded from the cross-origin bridge');
+    } finally { child.postMessage = oldPost; }
   });
   await test('pause stops document scrolling before subsequent steps', async (make, calls, stubs) => {
     const root = make(taskHTML('pdf'));
@@ -465,6 +573,10 @@ async function runTests() {
     const root = make('<div class="task"><div><div class="ans-job-icon ans-job-video ans-job-icon-clear" aria-label="任务点未完成"></div></div><iframe src="about:blank#/ananas/modules/video/index.html"></iframe></div><button class="nextChapter">next</button>'); chapter(root);
     const frame = root.querySelector('iframe'), icon = root.querySelector('.ans-job-icon');
     const doc = document.implementation.createHTMLDocument(); doc.body.innerHTML = '<video id="course-video"></video>';
+    let currentTime = 0;
+    Object.defineProperties(doc.querySelector('video'), {
+      duration: { value: 120 }, currentTime: { get: () => currentTime }
+    });
     let playCalls = 0, clicks = 0, paused = true;
     const player = { play() { playCalls++; paused = false; }, paused: () => paused,
       muted() {}, playbackRate() {}, on() {}, off() {} };
@@ -478,7 +590,7 @@ async function runTests() {
     await clock(async (advance) => {
       const state = track(api.chapterLoop()); await advance(10000);
       assert(playCalls > 0 && !state.done && !clicks, 'chapter skipped playback or failed to call the actual player');
-      icon.setAttribute('aria-label', '任务点已完成'); await advance(6000);
+      currentTime = 120; icon.setAttribute('aria-label', '任务点已完成'); await advance(6000);
       assert(state.done && state.value === true && clicks === 1, 'confirmed video never completed its chapter');
     });
   });
@@ -813,6 +925,44 @@ async function runTests() {
       assert(!state.done && !clicks, 'advancing video was interrupted');
       api.setPaused(true); await advance(3000);
       assert(state.done && state.value === false && !clicks, 'pause failed to stop the real video task');
+    });
+  });
+  for (const mode of ['stale-time', 'throws-time', 'throws-paused']) {
+    await test('advancing native video survives three-minute fallback with player ' + mode, async (make, calls, stubs) => {
+      const root = make(taskHTML('video') + '<button class="nextChapter">next</button>'); chapter(root);
+      const frame = root.querySelector('iframe'); callbackVideo(frame, false, 3600);
+      const media = frame.contentDocument.querySelector('video'), player = media.player;
+      Object.defineProperties(media, {
+        currentTime: { configurable: true, get: () => Date.now() / 1000 },
+        paused: { configurable: true, get: () => false }
+      });
+      player.currentTime = () => { if (mode === 'throws-time') throw new Error('synthetic player clock error'); return 0; };
+      if (mode === 'throws-paused') player.paused = () => { throw new Error('synthetic player state error'); };
+      stubs.enableRealVideo(); api.setConfig({ autoVideoEnd: false });
+      let clicks = 0; root.querySelector('button').onclick = () => clicks++;
+      await clock(async (advance) => {
+        const state = track(api.chapterLoop()); await advance(600000);
+        assert(!state.done && !clicks, 'native playback progress was ignored and video skipped');
+        api.setPaused(true); await advance(3000);
+        assert(state.done && state.value === false, 'task did not stop when paused');
+      });
+    });
+  }
+  await test('idle watchdog uses advancing native media when the player clock is stale', async (make) => {
+    const root = make(taskHTML('video', true) + '<button class="nextChapter">next</button>'); chapter(root);
+    const frame = root.querySelector('iframe'); callbackVideo(frame, false, 3600);
+    const media = frame.contentDocument.querySelector('video');
+    Object.defineProperties(media, {
+      currentTime: { configurable: true, get: () => Date.now() / 1000 },
+      paused: { configurable: true, get: () => false }
+    });
+    media.player.currentTime = () => 0;
+    let clicks = 0; root.querySelector('button').onclick = () => clicks++;
+    await clock(async (advance) => {
+      api.startWatch(); await advance(10000); assert(clicks === 1, 'page did not enter idle watch');
+      root.querySelector('.ans-job-icon').setAttribute('aria-label', '任务点未完成');
+      await advance(600000); assert(clicks === 1, 'idle watchdog skipped advancing native media');
+      api.setPaused(true); await advance(3000);
     });
   });
   await test('a completed video loses the playback exception and forces navigation after three more minutes', async (make, calls, stubs) => {

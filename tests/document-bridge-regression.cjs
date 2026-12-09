@@ -15,7 +15,7 @@ if (!browser) throw new Error('Set TEST_BROWSER to a Chromium executable');
 async function main() {
   let port;
   const server = http.createServer((req, res) => {
-    if (req.url === '/mooc-ans/screen/file') {
+    if (req.url === '/mooc-ans/screen/file' || req.url === '/innerurlNew') {
       res.writeHead(302, { Location: 'http://preview.chaoxing.com:' + port + '/reader/redirected' }); res.end(); return;
     }
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
@@ -27,6 +27,7 @@ async function main() {
     }
     const foreign = req.url === '/foreign';
     const unauthorized = req.url === '/unauthorized';
+    const book = req.url === '/book';
     const driver = `
       const frame = document.createElement('iframe');
       frame.style.cssText = 'width:500px;height:300px';
@@ -51,13 +52,13 @@ async function main() {
             if (!report.pending && report.targets.some(m => m.top > 0) && report.targets.every(m => m.bottom)) {
               const snapshot = await window.fixtureRequest(frame, window, 'dom');
               if (snapshot?.status !== 'ok' || !snapshot.html.includes('Synthetic pages only') || !snapshot.elements.some(m => m.scroll?.top > 0)) throw Error('cross-origin DOM or geometry missing');
-              document.getElementById('result').textContent = 'PASS real cross-origin redirect and null message source support scrolling and DOM capture through transferred port'; return;
+              document.getElementById('result').textContent = 'PASS ${book ? 'innerbook entry' : 'document entry'} cross-origin redirect and null message source support scrolling and DOM capture through transferred port'; return;
             }
           }
           throw Error('viewer did not reach bottom');
         } catch (error) { document.getElementById('result').textContent = 'FAIL ' + error.message; }
       };
-      frame.src = 'http://initial.chaoxing.com:${port}/mooc-ans/screen/file'; document.body.append(frame);
+      frame.src = 'http://initial.chaoxing.com:${port}${book ? '/innerurlNew' : '/mooc-ans/screen/file'}'; document.body.append(frame);
     `;
     res.end('<!doctype html><html><body><pre id="result">PENDING</pre>' + tabAPI(unauthorized ? 'wrong-tab-capability' : 'fixture-tab-capability') + script + '<script>' + driver + '</script></body></html>');
   });
@@ -66,7 +67,7 @@ async function main() {
   const tempRoot = path.resolve(os.tmpdir());
   const temp = fs.mkdtempSync(path.join(tempRoot, 'cx-doc-bridge-'));
   try {
-    for (const scenario of ['main', 'foreign', 'unauthorized']) {
+    for (const scenario of ['main', 'book', 'foreign', 'unauthorized']) {
       const foreign = scenario === 'foreign';
       const url = 'http://' + (foreign ? 'unrelated.example' : 'course.chaoxing.com') + ':' + port + '/' + scenario;
       const args = ['--headless', '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--no-proxy-server',

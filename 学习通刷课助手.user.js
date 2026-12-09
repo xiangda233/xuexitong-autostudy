@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         学习通刷课助手
 // @namespace    cx-auto-study
-// @version      1.0.33
+// @version      1.0.35
 // @description  学习通任务点自动完成:视频/音频原速静音连播、自动切章、弹题与章节测验自动答题(字体加密自动解密 + DeepSeek AI 作答)、文档/图片任务处理、拟人化防检测
 // @author       cx-auto-study contributors
 // @license      MIT
@@ -51,7 +51,8 @@
   const DEFAULT_CONFIG = {
     speed: 2,              // 视频倍速(默认 2x 最快;1 = 原速最安全,2x 检测风险最高,自行权衡)
     autoVideo: true,       // 自动处理视频任务
-    autoVideoEnd: true,    // 尝试一次正常跳至末尾;跳转受限或任务未完成时恢复播放
+    autoVideoEnd: false,   // 默认完整播放，末尾跳转仅由用户主动开启
+    videoPlaybackPolicyVersion: 1,
     autoAudio: true,       // 自动处理音频任务
     autoWork: true,        // 自动做章节测验
     autoSubmit: true,      // 正确率达标自动提交测验
@@ -86,12 +87,18 @@
         : JSON.parse(localStorage.getItem('cxConfig') || 'null');
       if (saved && typeof saved === 'object') {
         const config = Object.assign({}, DEFAULT_CONFIG, saved);
+        // 旧版默认打开末尾跳转；首次升级恢复完整播放，并保存一次迁移结果。
+        if (saved.videoPlaybackPolicyVersion !== DEFAULT_CONFIG.videoPlaybackPolicyVersion) {
+          config.autoVideoEnd = false;
+          config.videoPlaybackPolicyVersion = DEFAULT_CONFIG.videoPlaybackPolicyVersion;
+        }
         if (!Number.isSafeInteger(config.shortAnswerMaxChars) || config.shortAnswerMaxChars < 1) {
           config.shortAnswerMaxChars = DEFAULT_CONFIG.shortAnswerMaxChars;
         }
         for (const key of ['taskLoadTimeoutSeconds', 'taskConfirmTimeoutSeconds', 'taskRetrySeconds', 'taskStableSeconds']) {
           if (!Number.isSafeInteger(config[key]) || config[key] < 1 || config[key] > 86400) config[key] = DEFAULT_CONFIG[key];
         }
+        if (saved.videoPlaybackPolicyVersion !== config.videoPlaybackPolicyVersion) saveConfig(config);
         return config;
       }
     } catch (e) { /* ignore */ }
@@ -492,7 +499,7 @@
         '<div class="hint">默认 2x(最快);1 = 原速最安全,2x 被检测风险最高,自行权衡</div></div>' +
       '<div class="field"><div class="label">⏩ 支持跳转的视频自动跳至末尾</div>' +
         '<input id="cfgVideoEnd" type="checkbox" ' + (CONFIG.autoVideoEnd ? 'checked' : '') + '>' +
-        '<div class="hint">每个视频尝试一次正常跳转，保留最后 1 秒播放。跳转被拉回、受限或任务仍未完成时恢复正常播放。</div></div>' +
+        '<div class="hint">默认关闭，完整播放后再确认任务。主动开启后尝试跳至最后 1 秒；跳转受限或平台未确认时恢复播放。</div></div>' +
       '<div class="field"><div class="label">🤖 AI 答题(DeepSeek)</div>' +
         '<input id="cfgAI" type="checkbox" ' + (CONFIG.aiEnabled ? 'checked' : '') + '>' +
         '<div class="hint">开启后,题库查不到的题目交给大模型自动作答(单选/判断接近 100%)。需在下方填写 API Key</div></div>' +
@@ -1181,6 +1188,8 @@
           module: pathOnly(icon.parentElement?.querySelector('iframe')?.src || '') })),
         modules: Array.from(doc.querySelectorAll('iframe')).map((frame) => ({ path: pathOnly(frame.src),
           supplementaryDocument: isSupplementaryDocument(frame),
+          awaitingPlaybackEnd: videoTaskAwaitingEnd(frame),
+          playbackWatch: taskPlaybackChecks.get(frame) || null,
           readyState: (() => { try { return frame.contentDocument?.readyState || 'inaccessible'; } catch (_) { return 'inaccessible'; } })() })),
         videos: Array.from(doc.querySelectorAll('video')).map((media) => ({ id: media.id,
           currentTime: media.currentTime, duration: Number.isFinite(media.duration) ? media.duration : null,
@@ -1304,7 +1313,7 @@
     if (button) { button.disabled = true; button.textContent = '正在采集网页元素…'; }
     try {
     const scan = scanQuestionFrames();
-    const data = { time: new Date().toISOString(), version: scriptVersion(), build: 'document-only-completion-1',
+    const data = { time: new Date().toISOString(), version: scriptVersion(), build: 'reader-parents-video-end-1',
       aiConfigured: !!(CONFIG.aiEnabled && CONFIG.aiKey), inaccessibleFrames: scan.inaccessible,
       ai: { model: CONFIG.aiModel, visionModel: CONFIG.aiVisionModel, requests: aiChecks.slice() },
       taskConfig: { autoVideo: CONFIG.autoVideo, autoVideoEnd: CONFIG.autoVideoEnd,
@@ -2819,8 +2828,30 @@ function listFontFaces(doc           = document)                 {
   let dailyLimitReached = false;
 
   /* ==================== 任务点处理 ==================== */
+  const activeVideoTasks = new WeakMap();
+
+  function videoPlaybackAtEnd(found) {
+    try {
+      if (found.media.seeking) return false;
+      const nativeDuration = Number(found.media.duration);
+      // 原生媒体元数据有效时，以实际进度为准，防止播放器缓存提前报结束。
+      const duration = Number.isFinite(nativeDuration) && nativeDuration > 0 ? nativeDuration : Number(found.player.duration?.());
+      const current = Number.isFinite(nativeDuration) && nativeDuration > 0 ? Number(found.media.currentTime) : Number(found.player.currentTime?.());
+      return Number.isFinite(duration) && duration > 0 && Number.isFinite(current) &&
+        current >= duration - 0.25 && (found.media.ended || current >= duration);
+    } catch (_) { return false; }
+  }
+
+  function videoTaskAwaitingEnd(iframe) {
+    const active = iframe && activeVideoTasks.get(iframe);
+    try {
+      return !!active && iframe.contentDocument === active.document && !videoPlaybackAtEnd(active.found);
+    } catch (_) { return !!active; }
+  }
+
   function isJobComplete(icon) {
     if (!icon) return false;
+    if (videoTaskAwaitingEnd(taskFrameForIcon(icon))) return false;
     const label = (icon.getAttribute('aria-label') || '').replace(/\s+/g, '');
     // 无障碍状态比样式类优先，明确未完成时不能因 clear 类跳过播放。
     if (/未完成|未通过|待完成|待学习|未学习|进行中/.test(label)) {
@@ -2873,9 +2904,8 @@ function listFontFaces(doc           = document)                 {
       if (typeof win.isUnFinishJob !== 'function' || win.isUnFinishJob() !== false) return false;
       const found = context || findVideoPlayer(win);
       if (!found) return false;
-      const duration = Number(found.player.duration?.());
-      // 页面尚未取得媒体元数据时，默认 false 不作为完成证据。
-      return found.media.readyState >= 1 || (Number.isFinite(duration) && duration > 0);
+      // 此回调也可能在加载时或播放中返回默认 false，须同时核对实际末尾进度。
+      return videoPlaybackAtEnd(found);
     } catch (_) { return false; }
   }
 
@@ -3101,6 +3131,7 @@ function listFontFaces(doc           = document)                 {
     taskCheckpoint(signal);
     const { player, win, media, kind } = found;
     const moduleDocument = iframe.contentDocument, chapterDocument = outerWin?.document, playerDocument = win.document;
+    activeVideoTasks.set(iframe, { document: moduleDocument, found });
     const contextActive = () => {
       try {
         return iframe.isConnected !== false && media.isConnected !== false && iframe.contentDocument === moduleDocument &&
@@ -3124,7 +3155,8 @@ function listFontFaces(doc           = document)                 {
     log(`▶ 开始播放视频(${kind}, 静音, ${CONFIG.speed}x 原速)`, 'ok');
     const playbackStartedAt = Date.now();
     const jobScope = taskJobScope(iframe);
-    const isComplete = () => scopeJobComplete(jobScope || taskJobScope(iframe)) || videoFrameReportsComplete(iframe, found);
+    const isComplete = () => videoPlaybackAtEnd(found) &&
+      (scopeJobComplete(jobScope || taskJobScope(iframe)) || videoFrameReportsComplete(iframe, found));
     const endJump = createVideoEndJump(player, win, CONFIG.autoVideoEnd, Date.now(), isComplete);
     await new Promise((resolve, reject) => {
       let finished = false;
@@ -3134,6 +3166,7 @@ function listFontFaces(doc           = document)                 {
       const onEnded = () => {
         if (finished) return;
         if (!contextActive()) { finish(new Error('视频播放器页面已切换')); return; }
+        if (!videoPlaybackAtEnd(found)) return;
         if (endedAt === null) endedAt = Date.now();
         endJump.handleEnded();
         log('视频播放结束，等待任务点完成标记');
@@ -3237,7 +3270,7 @@ function listFontFaces(doc           = document)                 {
   const documentScrollChecks = new WeakMap();
 
   function isDocumentPreviewPath(path) {
-    return /^\/(?:mooc-ans\/|mooc2-ans\/)?screen\/file\/?$/.test(path);
+    return /^\/(?:mooc-ans\/|mooc2-ans\/)?screen\/file\/?$/.test(path) || /^\/innerurlNew\/?$/.test(path);
   }
 
   function courseMessageOrigin(origin) {
@@ -3254,12 +3287,17 @@ function listFontFaces(doc           = document)                 {
     return !node.closest('#cx-panel, #cxCfgPanel, #cxLogs');
   }
 
-  function scrollDocumentWindow(win) {
+  function scrollDocumentWindow(win, containingFrame = null) {
     const doc = win.document, root = doc.scrollingElement || doc.documentElement;
     const targets = [], frames = [];
     if (doc.readyState !== 'complete' || !doc.body?.children.length || !root?.clientHeight) return { ready: false, targets, frames };
     targets.push(root);
-    for (const el of doc.body.querySelectorAll('*')) {
+    const nodes = [];
+    if (containingFrame) {
+      // 只滚动阅读 iframe 的祖先容器，避免操作同页目录或其他资源。
+      for (let el = containingFrame.parentElement; el; el = el.parentElement) nodes.push(el);
+    } else nodes.push(...doc.body.querySelectorAll('*'));
+    for (const el of nodes) {
       if (el.tagName === 'IFRAME') {
         if (documentNodeVisible(el, win) && !/^(?:javascript:|about:blank$)/i.test(el.getAttribute('src') || '')) frames.push(el);
         continue;
@@ -3279,6 +3317,18 @@ function listFontFaces(doc           = document)                 {
         bottom: el.scrollTop >= Math.max(0, el.scrollHeight - el.clientHeight) - 2 };
     });
     return { ready: true, targets: metrics, frames };
+  }
+
+  function scrollDocumentParents(iframe) {
+    const targets = [];
+    for (let frame = iframe, depth = 0; frame && depth < 4; depth++) {
+      const win = frame.ownerDocument?.defaultView;
+      if (!win) break;
+      const own = scrollDocumentWindow(win, frame);
+      targets.push(...own.targets);
+      try { frame = win.frameElement; } catch (_) { break; }
+    }
+    return targets;
   }
 
   async function documentExportCapability(create = false) {
@@ -3399,16 +3449,27 @@ function listFontFaces(doc           = document)                 {
   async function pdfTask(iframe, signal = null) {
     await waitIframeLoaded(iframe, timingMs('taskLoadTimeoutSeconds'), signal);
     taskCheckpoint(signal);
-    const win = iframe.contentWindow, doc = win.document, started = Date.now();
+    let win = iframe.contentWindow, doc = win.document;
+    const started = Date.now(), chapterDoc = iframe.ownerDocument, source = iframe.getAttribute('src');
+    const kind = /\/modules\/innerbook\//.test(iframe.getAttribute('src') || '') ? '图书' : '文档';
     let signature = '', stableAt = Date.now(), lastReport = null;
-    log('文档预览：逐屏滚动并等待页面加载');
+    log(kind + '预览：逐屏滚动并等待页面加载');
     while (true) {
       taskCheckpoint(signal);
-      if (PAUSED) throw new Error('已暂停，保留当前文档任务');
-      if (!iframe.isConnected || iframe.contentDocument !== doc) throw new Error('文档任务页面已切换');
+      if (PAUSED) throw new Error('已暂停，保留当前' + kind + '任务');
+      if (!iframe.isConnected || iframe.ownerDocument !== chapterDoc || iframe.getAttribute('src') !== source) throw new Error(kind + '任务页面已切换');
+      if (iframe.contentDocument !== doc) {
+        // 阅读入口可能在同一模块中重载，重新采集并等待新页面滚动稳定。
+        await waitIframeLoaded(iframe, timingMs('taskLoadTimeoutSeconds'), signal);
+        taskCheckpoint(signal);
+        win = iframe.contentWindow; doc = win.document;
+        signature = ''; stableAt = Date.now();
+        log(kind + '预览已重载，继续滚动当前阅读页');
+      }
       if (scopeJobComplete(taskJobScope(iframe))) return;
       const report = await scrollDocumentTree(win, 0, signal);
       taskCheckpoint(signal);
+      report.targets.push(...scrollDocumentParents(iframe));
       lastReport = report;
       documentScrollChecks.set(doc, report);
       const next = JSON.stringify(report);
@@ -3416,11 +3477,11 @@ function listFontFaces(doc           = document)                 {
       if (report.targets.length && !report.pending && report.targets.every((m) => m.bottom) &&
           Date.now() - stableAt >= timingMs('taskStableSeconds')) break;
       if (Date.now() - started >= Math.max(timingMs('taskLoadTimeoutSeconds'), timingMs('taskStableSeconds') + 1000)) {
-        throw new Error(lastReport?.inaccessible ? '文档预览页未响应，请更新脚本并刷新整页后重试' : '文档仍在加载或尚未滚动到底部');
+        throw new Error(lastReport?.inaccessible ? kind + '预览页未响应，请更新脚本并刷新整页后重试' : kind + '仍在加载或尚未滚动到底部');
       }
       await sleep(0.5);
     }
-    log('文档已滚动到底部，等待平台确认');
+    log(kind + '已滚动到底部，等待平台确认');
   }
 
   // 图片任务点:没有视频,打开后"看完"图片即完成(停留 + 轻微滚动模拟查看)
@@ -3552,6 +3613,7 @@ function listFontFaces(doc           = document)                 {
   let nextScanAt = 0;
   const TASK_STALL_MS = 180000;
   let taskStallTimes = new WeakMap();
+  const taskPlaybackChecks = new WeakMap();
 
   // 按当前任务保留计时，短超时后的重试不会重新获得三分钟。
   // 视频仅在播放进度持续前进、且平台尚未报告完成时刷新计时。
@@ -3563,12 +3625,25 @@ function listFontFaces(doc           = document)                 {
         const complete = scopeJobComplete(taskJobScope(videoFrame)) || videoFrameReportsComplete(videoFrame);
         const found = findVideoPlayer(videoFrame.contentWindow);
         if (!found) continue;
-        const time = Number(found.player.currentTime?.() ?? found.media.currentTime);
+        // 原生媒体和播放器各自采样；播放器缓存值或接口异常不能掩盖实际播放进度。
+        const nativeTime = Number(found.media.currentTime);
+        const nativePlaying = !found.media.paused && !found.media.ended;
+        let playerTime = NaN, playerPlaying = false, playerReadError = false;
+        try {
+          if (typeof found.player.currentTime === 'function') playerTime = Number(found.player.currentTime());
+          playerPlaying = !found.player.paused() && !found.media.ended;
+        } catch (_) { playerReadError = true; }
         const previous = state.samples.get(videoFrame);
         if (complete && previous && !previous.complete) state.since = Date.now();
-        const playing = !found.player.paused() && !found.media.ended && Number.isFinite(time);
-        if (!complete && playing && previous && previous.media === found.media && time > previous.time + 0.01) state.since = Date.now();
-        state.samples.set(videoFrame, { time, complete, media: found.media });
+        const advancing = (current, prior) => Number.isFinite(current) && Number.isFinite(prior) && current > prior + 0.01;
+        const progressing = !!(previous && previous.media === found.media && (
+          (nativePlaying && advancing(nativeTime, previous.nativeTime)) ||
+          (playerPlaying && advancing(playerTime, previous.playerTime))));
+        if (!complete && progressing) state.since = Date.now();
+        state.samples.set(videoFrame, { nativeTime, playerTime, complete, media: found.media });
+        taskPlaybackChecks.set(videoFrame, { nativeTime, playerTime: Number.isFinite(playerTime) ? playerTime : null,
+          nativePlaying, playerPlaying, playerReadError, progressing, complete,
+          stalledSeconds: Math.floor((Date.now() - state.since) / 1000) });
       } catch (_) { /* 未加载或跨域视频按无进展计时 */ }
     }
   }
@@ -3693,7 +3768,7 @@ function listFontFaces(doc           = document)                 {
 
   function moduleFramesIn(root) {
     return Array.from(root.querySelectorAll('iframe')).filter((f) =>
-      /\/ananas\/modules\/(video|audio|work|pdf|img|image|picture)\//.test(f.getAttribute('src') || ''));
+      /\/ananas\/modules\/(video|audio|work|pdf|innerbook|img|image|picture)\//.test(f.getAttribute('src') || ''));
   }
 
   function chapterModuleFrames(cardsWin) {
@@ -3845,7 +3920,7 @@ function listFontFaces(doc           = document)                 {
       await workTask(iframe, signal);
       taskCheckpoint(signal);
       if (workFrameNotCreated(iframe)) { log('教师未创建完成该测验，跳过当前测验', 'info'); return; }
-    } else if (/\/modules\/pdf\//.test(src)) {
+    } else if (/\/modules\/(pdf|innerbook)\//.test(src)) {
       await pdfTask(iframe, signal);
     } else if (/\/modules\/(img|image|picture)\//.test(src)) {
       await imageTask(iframe, signal);

@@ -146,6 +146,16 @@ async function runTests() {
       assert(cfg.taskLoadTimeoutSeconds === 180 && cfg.taskConfirmTimeoutSeconds === 180 && cfg.taskRetrySeconds === 30 && cfg.taskStableSeconds === 3, 'invalid stored values survived');
     } finally { delete window.GM_getValue; }
   });
+  await test('upgrade disables old default seeking once and preserves later explicit choices', () => {
+    let saved;
+    window.GM_getValue = () => saved || { autoVideoEnd: true };
+    window.GM_setValue = (key, value) => { saved = { ...value }; };
+    try {
+      assert(api.loadConfig().autoVideoEnd === false && saved?.videoPlaybackPolicyVersion === 1, 'upgrade kept automatic seeking enabled');
+      saved.autoVideoEnd = true;
+      assert(api.loadConfig().autoVideoEnd === true, 'explicit new choice was overwritten');
+    } finally { delete window.GM_getValue; delete window.GM_setValue; }
+  });
   await test('existing Video.js player is resolved without constructing a player on the tech node', () => {
     const doc = document.implementation.createHTMLDocument();
     doc.body.innerHTML = '<div id="course-player" class="video-js"><video id="course-player_html5_api"></video></div>';
@@ -263,6 +273,7 @@ async function runTests() {
       await flush();
       assert(!resolved, 'unfinished platform task treated as complete');
       complete = true;
+      player.currentTime(120);
       ended();
       await advance();
       await task;
