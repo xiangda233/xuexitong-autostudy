@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         学习通刷课助手
 // @namespace    cx-auto-study
-// @version      1.0.32
+// @version      1.0.33
 // @description  学习通任务点自动完成:视频/音频原速静音连播、自动切章、弹题与章节测验自动答题(字体加密自动解密 + DeepSeek AI 作答)、文档/图片任务处理、拟人化防检测
 // @author       cx-auto-study contributors
 // @license      MIT
@@ -1304,7 +1304,7 @@
     if (button) { button.disabled = true; button.textContent = '正在采集网页元素…'; }
     try {
     const scan = scanQuestionFrames();
-    const data = { time: new Date().toISOString(), version: scriptVersion(), build: 'three-minute-stall-fallback-1',
+    const data = { time: new Date().toISOString(), version: scriptVersion(), build: 'document-only-completion-1',
       aiConfigured: !!(CONFIG.aiEnabled && CONFIG.aiKey), inaccessibleFrames: scan.inaccessible,
       ai: { model: CONFIG.aiModel, visionModel: CONFIG.aiVisionModel, requests: aiChecks.slice() },
       taskConfig: { autoVideo: CONFIG.autoVideo, autoVideoEnd: CONFIG.autoVideoEnd,
@@ -3887,7 +3887,9 @@ function listFontFaces(doc           = document)                 {
           const pending = icons.some((item) => !ignoredIcon(item) && !isJobComplete(item) && !workFrameNotCreated(taskFrameForIcon(item))) ||
             frames.some((frame) => !forced.has(frame) && !chapterFrameResolved(frame));
           if (pending) throw new Error('本页其他任务已检查，仍有未完成任务等待重试' + (failures.length ? '：' + failures.join('；') : ''));
-          if (!icons.length && !forced.size && !frames.some(workFrameNotCreated)) throw new Error('任务点标记尚未加载，保留当前章节');
+          if (!icons.length && !forced.size && !frames.some((frame) => workFrameNotCreated(frame) || isSupplementaryDocument(frame))) {
+            throw new Error('任务点标记尚未加载，保留当前章节');
+          }
           return;
         }
         log('发现尚未确认完成的模块，补充扫描: ' + (orphan.getAttribute('src') || ''), 'warn');
@@ -3926,7 +3928,8 @@ function listFontFaces(doc           = document)                 {
       if (cardsWin.document !== expectedDoc) throw new Error('章节页面已切换');
       const icons = Array.from(expectedDoc.querySelectorAll('.ans-job-icon'));
       const frames = chapterModuleFrames(cardsWin);
-      if ((!icons.length && !forced.size && !frames.some(workFrameNotCreated)) ||
+      // 纯附带课件页面本来就没有任务图标；每轮重查分类，迟到的任务标识仍会阻止切章。
+      if ((!icons.length && !forced.size && !frames.some((frame) => workFrameNotCreated(frame) || isSupplementaryDocument(frame))) ||
           !icons.every((icon) => forced.has(icon) || forced.has(taskFrameForIcon(icon)) || isJobComplete(icon) || workFrameNotCreated(taskFrameForIcon(icon))) ||
           frames.some((frame) => !forced.has(frame) && !chapterFrameResolved(frame))) { stableAt = null; return false; }
       if (stableAt === null) stableAt = Date.now();
@@ -3934,6 +3937,11 @@ function listFontFaces(doc           = document)                 {
     }, '本章仍有未确认完成的任务点', Math.max(timingMs('taskConfirmTimeoutSeconds'), timingMs('taskStableSeconds') + 1000), signal);
     if (forced.size) {
       log('⏭ 三分钟兜底：卡住项已跳过，其余任务已确认，准备进入下一节', 'warn');
+      return;
+    }
+    const frames = chapterModuleFrames(cardsWin);
+    if (!expectedDoc.querySelector('.ans-job-icon') && frames.length && frames.every(isSupplementaryDocument)) {
+      log('本节仅含未设置任务点的附带课件，无需等待完成标记', 'info');
       return;
     }
     const skipped = chapterModuleFrames(cardsWin).filter(workFrameNotCreated).length;

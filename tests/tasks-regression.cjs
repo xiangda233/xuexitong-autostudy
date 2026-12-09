@@ -671,6 +671,72 @@ async function runTests() {
       assert(root.querySelectorAll('.ans-job-icon').length === 1, 'supplement gained a fabricated completion marker');
     });
   });
+  for (const count of [1, 2]) {
+    await test('new card with only ' + count + ' supplementary documents advances without task markers', async (make, calls) => {
+      const root = make(supplementHTML().repeat(count) + '<button class="nextChapter">next</button>'); chapter(root);
+      let clicks = 0; root.querySelector('button').onclick = () => clicks++;
+      await clock(async (advance) => {
+        const state = track(api.chapterLoop()); await advance(10000);
+        assert(state.done && state.value === true && clicks === 1 && !calls.length, 'document-only card waited for nonexistent markers');
+        assert(!root.querySelector('.ans-job-icon, .ans-job-finished'), 'supplement gained fabricated completion');
+      });
+    });
+  }
+  await test('document-only card resets confirmation when task metadata arrives late', async (make, calls) => {
+    const root = make(supplementHTML() + '<button class="nextChapter">next</button>'); chapter(root);
+    const frame = root.querySelector('iframe');
+    let clicks = 0; root.querySelector('button').onclick = () => clicks++;
+    await clock(async (advance) => {
+      const state = track(api.chapterLoop()); await advance(4000);
+      frame.setAttribute('jobid', 'fixture-late-task');
+      await advance(6000); assert(!state.done && !clicks, 'late task metadata was ignored');
+      frame.removeAttribute('jobid'); await advance(2000);
+      assert(!state.done && !clicks, 'completion stability timer was not reset');
+      await advance(5000);
+      assert(state.done && state.value === true && clicks === 1 && !calls.length, 'restored supplementary card stayed blocked');
+    });
+  });
+  await test('document-only card with an unknown sibling still waits for that sibling', async (make, calls) => {
+    const root = make(supplementHTML() + '<iframe src="about:blank#/ananas/modules/pdf/index.html"></iframe><button class="nextChapter">next</button>'); chapter(root);
+    api.setConfig({ taskConfirmTimeoutSeconds: 4 });
+    let clicks = 0; root.querySelector('button').onclick = () => clicks++;
+    await clock(async (advance) => {
+      const state = track(api.chapterLoop()); await advance(16000);
+      assert(state.done && state.value === false && !clicks && calls.join() === 'pdf', 'supplement masked an unconfirmed document');
+    });
+  });
+  await test('document-only card respects disabled automatic navigation', async (make, calls) => {
+    const root = make(supplementHTML() + '<button class="nextChapter">next</button>'); chapter(root);
+    api.setConfig({ autoJump: false });
+    let clicks = 0; root.querySelector('button').onclick = () => clicks++;
+    await clock(async (advance) => {
+      const state = track(api.chapterLoop()); await advance(200000);
+      assert(state.done && state.value === true && !clicks && !calls.length, 'document-only completion ignored navigation setting');
+    });
+  });
+  await test('document-only card stops confirmation when paused', async (make) => {
+    const root = make(supplementHTML() + '<button class="nextChapter">next</button>'); chapter(root);
+    let clicks = 0; root.querySelector('button').onclick = () => clicks++;
+    await clock(async (advance) => {
+      const state = track(api.chapterLoop()); await advance(4000);
+      api.setPaused(true); await advance(200000);
+      assert(state.done && state.value === false && !clicks, 'paused document-only card navigated');
+    });
+  });
+  await test('read document with stale completion marker allows chapter fallback after three minutes', async (make, calls, stubs) => {
+    const root = make(taskHTML('pdf') + taskHTML('video', true) + '<button class="nextChapter">next</button>'); chapter(root);
+    const frame = root.querySelector('iframe'), page = scrollPage(frame);
+    stubs.enableRealPdf();
+    let clicks = 0; root.querySelector('button').onclick = () => clicks++;
+    await clock(async (advance) => {
+      const state = track(api.chapterLoop()); await advance(30000);
+      assert(page.box.scrollTop + page.box.clientHeight >= page.box.scrollHeight - 2, 'document was not read to the bottom');
+      assert(!state.done && !clicks, 'reading alone completed a real task');
+      await advance(160000);
+      assert(state.done && state.value === true && clicks === 1, 'stale document marker blocked fallback');
+      assert(root.querySelector('.ans-job-icon').getAttribute('aria-label') === '任务点未完成', 'fallback changed platform status');
+    });
+  });
   await test('supplementary PPT never permits navigation past an unfinished video', async (make, calls) => {
     const root = make(taskHTML('video') + supplementHTML() + '<button class="nextChapter">next</button>'); chapter(root);
     let clicks = 0; root.querySelector('button').onclick = () => clicks++;
