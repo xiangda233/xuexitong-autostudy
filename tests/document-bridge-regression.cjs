@@ -35,7 +35,7 @@ async function main() {
         try {
           let report;
           for (let i = 0; i < 12; i++) {
-            report = await window.fixtureRequest(frame, window);
+            report = await window.fixtureRequest(frame, window, 'scroll', ${book});
             if (${foreign}) {
               if (report?.bridges?.[0]?.status !== 'timeout') throw Error('foreign ancestor accepted');
               const snapshot = await window.fixtureRequest(frame, window, 'dom');
@@ -49,6 +49,7 @@ async function main() {
               document.getElementById('result').textContent = 'PASS DOM capture requires matching userscript tab capability'; return;
             }
             if (!report.bridges[0].origin.startsWith('http://preview.chaoxing.com:') || report.bridges[0].path !== '/reader/redirected') throw Error('redirected worker was not bootstrapped');
+            if (${book} && i === 0 && !report.targets.every(m => m.bottom)) throw Error('immediate mode did not propagate across origins');
             if (!report.pending && report.targets.some(m => m.top > 0) && report.targets.every(m => m.bottom)) {
               const snapshot = await window.fixtureRequest(frame, window, 'dom');
               if (snapshot?.status !== 'ok' || !snapshot.html.includes('Synthetic pages only') || !snapshot.elements.some(m => m.scroll?.top > 0)) throw Error('cross-origin DOM or geometry missing');

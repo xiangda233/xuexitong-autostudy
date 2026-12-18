@@ -132,6 +132,117 @@ async function runTests() {
       el.remove();
     }
   });
+  await testAsync('panel layout and real-time balance query', async () => {
+    const api = window.testApi;
+    api.setConfig({aiKey:'fixture',aiUrl:'https://api.deepseek.com/v1/chat/completions'});
+    api.initPanel();
+    const panel=document.getElementById('cx-panel');
+    const logs=document.getElementById('cxLogs');
+    logs.textContent='fixture '.repeat(300);
+    assert(logs.getBoundingClientRect().bottom <= panel.getBoundingClientRect().bottom + 1,'log area clipped');
+    logs.textContent='';
+    api.showConfigUI();
+    let calls=0;
+    window.GM_xmlhttpRequest = r => {
+      calls++;
+      assert(r.url==='https://api.deepseek.com/user/balance' && r.method==='GET' && !r.data, 'wrong balance endpoint');
+      r.onload({status:200,responseText:JSON.stringify({is_available:true,balance_infos:[{currency:'CNY',total_balance:'8.13'}]})});
+    };
+    try {
+      await document.getElementById('cfgProbe').onclick();
+      assert(calls===1 && document.getElementById('cfgProbeResult').textContent.includes('8.13 CNY'), 'balance not displayed');
+    } finally { document.getElementById('cfgClose').click(); delete window.GM_xmlhttpRequest; }
+  });
+  await testAsync('400 image fetch error retries with inline data and no API token sent to image host', async () => {
+    const api = window.testApi;
+    const q={question:'<img src="https://p.ananas.chaoxing.com/q.png">',type:'0',options:['AA','BB']};
+    let posts=0, gets=0;
+    window.GM_xmlhttpRequest = r => {
+      if (r.method==='GET') {
+        gets++;
+        assert(!r.headers && r.anonymous && r.url.includes('chaoxing.com/'),'image auth leak');
+        return r.onload({status:200,response:new Uint8Array([137,80,78,71,13,10,26,10,0]).buffer});
+      }
+      if (++posts===1) return r.onload({status:400,responseText:'Failed to download image from source'});
+      assert(r.data.includes('data:image/png;base64,'),'no inline image');
+      r.onload({status:200,responseText:JSON.stringify({choices:[{message:{content:'B'}}]})});
+    };
+    try {
+      const result=await api.channelAI(q);
+      assert(result.answer.join('')==='B' && posts===2 && gets===1,'retry failed');
+    } finally { delete window.GM_xmlhttpRequest; }
+  });
+  await testAsync('image failure never fetches arbitrary URLs or submits text without an image', async () => {
+    let calls=0;
+    window.GM_xmlhttpRequest=r=>{calls++;r.onload({status:400,responseText:'Failed to download image'});};
+    try {
+      const answer=await window.testApi.channelAI({type:'0',question:'<img src="https://localhost/secret">',options:['a','b']});
+      assert(!answer.answer.length && calls===1,'unsafe or unlimited retry');
+    } finally {delete window.GM_xmlhttpRequest;}
+  });
+  for (const mode of ['partial','changed','missing','late','complete']) {
+    await testAsync('submission guard '+mode,async()=>{
+      const api=window.testApi;
+      const frame=document.createElement('iframe'); document.body.append(frame);
+      const inner=frame.contentDocument.createElement('iframe'); frame.contentDocument.body.append(inner);
+      const doc=inner.contentDocument;
+      doc.body.innerHTML=[1,2,3].map(i=>'<div class="TiMu"><div class="Zy_TItle">题目'+i+'</div><ul><li><input type="radio" name="r'+i+'"><span class="after">甲</span></li><li><input type="radio" name="r'+i+'"><span class="after">乙</span></li></ul></div>').join('');
+      if(mode==='missing')doc.body.insertAdjacentHTML('beforeend','<div class="TiMu"></div>');
+      let submits=0, count=0;
+      inner.contentWindow.btnBlueSubmit=()=>submits++;
+      api.setConfig({aiEnabled:true,aiKey:'fixture',useTiku:false,autoSubmit:true,minAccuracy:0.6,answerIntervalMin:0,answerIntervalMax:0,submitDelayMin:mode==="late"?0.4:0,submitDelayMax:mode==="late"?0.4:0});
+      window.GM_xmlhttpRequest=r=>{
+        count++;
+        if(mode==='late' && count===3) setTimeout(()=>doc.querySelector('input:checked').checked=false,50);
+        if(mode==='changed' && count===3)doc.querySelector('input:checked').checked=false;
+        if(mode==='partial' && count===3)return r.onload({status:500,responseText:'error'});
+        r.onload({status:200,responseText:JSON.stringify({choices:[{message:{content:'B'}}]})});
+      };
+      try {
+        await api.workTask(frame);
+        assert(count===3 && submits===(mode==='complete'?1:0),'requests='+count+', submits='+submits);
+      } finally {
+        frame.remove(); delete window.GM_xmlhttpRequest;
+        api.setConfig({autoSubmit:false,aiEnabled:false,aiKey:''});
+      }
+    });
+  }
+  for (const repeated of [false,true]) {
+    await testAsync('402 available balance retry is bounded, repeated='+repeated,async()=>{
+      const api=window.testApi; let probes=0,posts=0;
+      api.setConfig({aiEnabled:true,aiKey:'fixture',aiUrl:'https://api.deepseek.com/v1/chat/completions'});
+      window.GM_xmlhttpRequest=req=>{
+        if(req.method==='GET'){
+          probes++;
+          return req.onload({status:200,responseText:JSON.stringify({is_available:true})});
+        }
+        if(++posts===1 || repeated)return req.onload({status:402,responseText:'Insufficient Balance'});
+        req.onload({status:200,responseText:JSON.stringify({choices:[{message:{content:'A'}}]})});
+      };
+      try{
+        const r=await api.channelAI({type:'0',question:'fixture',options:['1','2']});
+        assert(posts===2 && probes===1 && r.answer.join('')===(repeated?'':'A'),'unexpected retries or wrong response');
+        if(repeated)assert(document.getElementById('cxAiError').textContent.includes('余额可用'),'misleading 402 warning');
+      }finally{
+        delete window.GM_xmlhttpRequest;api.showConfigUI();document.getElementById('cfgSave').click();
+      }
+    });
+  }
+  await testAsync('402 stops repeats and saving credentials immediately restores answer requests', async () => {
+    let count=0;
+    const api=window.testApi, q={type:'0',question:'fixture',options:['a','b']};
+    api.setConfig({aiEnabled:true,aiKey:'fixture-key',useTiku:false});
+    window.GM_xmlhttpRequest = req => req.method==='GET' ?
+      req.onload({status:200,responseText:JSON.stringify({is_available:false,balance_infos:[]})}) : req.onload(++count===1 ? {status:402,responseText:'Insufficient Balance'} :
+      {status:200,responseText:JSON.stringify({choices:[{finish_reason:'stop',message:{content:'B'}}]})});
+    try {
+      await api.channelAI(q); await api.channelAI(q);
+      assert(count===1,'repeated billing failures');
+      api.showConfigUI(); document.getElementById('cfgAIKey').value='fixture-new';
+      document.getElementById('cfgSave').click();
+      assert((await api.channelAI(q)).answer.join('')==='B' && count===2,'stale cooldown');
+    } finally { delete window.GM_xmlhttpRequest; }
+  });
   await testAsync('official DeepSeek routes image questions to vision and keeps every image on retry', async () => {
     const q = { type: '0', question: '题干<img src="https://p.ananas.chaoxing.com/stem.png">',
       options: ['a', 'b', 'c', 'd'].map((x) => `<img src="https://p.ananas.chaoxing.com/${x}.png">`) };
